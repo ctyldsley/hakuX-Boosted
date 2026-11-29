@@ -119,6 +119,12 @@ int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
            ->header.signal_state) {
     NoteSignalStamp();
   }
+  if (manual_reset_) {
+    // hakuX-Boosted (xenia-edge 921c5d3): releases every waiter parked right
+    // now, even if the event is reset before they run. Must precede the wake
+    // below.
+    pulse_epoch_.fetch_add(1);
+  }
   event_->Set();
   memory()->TranslateVirtual<X_KEVENT*>(guest_object())->header.signal_state =
       1;
