@@ -28,6 +28,11 @@ installed), drew with flicker, skipped 2,253 draws and stalled at frame
 
 No build of this fork has been installed or run. In particular:
 
+- **The Xendroid+ batch (2026-11-29, `ccr-f46b1c77-bod18b`).** Eight
+  fixes in shared code: MMIO byte order, event set and pulse, `stwcx.` ABA
+  and the LSE check, shader publish order, the in-pass LRU, Halo 4's empty
+  fetch swizzle, the alert slot, VMX denormals. Not built or run;
+  `boosted/notes/xendroid-plus.md` says what to watch.
 - **The combined app.** That the 360 library opens from hakuX's library,
   that a 360 image picked in hakuX's library boots in the 360 core, that
   both sides' settings and data survive side by side.
@@ -103,3 +108,12 @@ defers to per-file headers). hakuX and XenDroid are published by the same
 account, so asking upstream to state XenDroid's licence should be simple.
 Until it does, treat redistribution of APKs containing the XenDroid frontend
 as not cleared. Building and running it yourself is not affected.
+
+**Code from Xendroid+ (AGPL-3.0).** Some fixes on `ccr-f46b1c77-bod18b`
+(2026-11-29) are ported from Xendroid+ (`phforner0/Xendroid-Plus`), which is
+AGPL-3.0; `boosted/docs/ARCHITECTURE.md` marks each one. GPL-3.0 permits
+combining with AGPL-3.0 code (its section 13), but those parts keep the
+AGPL's terms, including its section 13 duty to offer source to users who
+interact with the program over a network. Fixes also available from
+`has207/xenia-edge` (BSD) were taken from there instead. Settle this with
+the XenDroid question above before distributing a build.
