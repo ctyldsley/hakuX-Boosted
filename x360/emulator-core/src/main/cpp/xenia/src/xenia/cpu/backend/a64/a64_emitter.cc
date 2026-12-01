@@ -1838,9 +1838,9 @@ void A64Emitter::CallIndirect(const hir::Instr* instr, int reg_index) {
           if (cvars::log_resolve_calls) {
             // hakuX-Boosted: which function's return missed, for
             // ResolveFunction's log (x17 is free here; w16 holds the target).
-            e.mov(w17, e.current_guest_function_);
-            e.str(w17, ptr(x19, static_cast<uint32_t>(offsetof(
-                                    A64BackendContext, return_miss_from))));
+            e.mov(e.w17, e.current_guest_function_);
+            e.str(e.w17, ptr(e.x19, static_cast<uint32_t>(offsetof(
+                                        A64BackendContext, return_miss_from))));
           }
           e.emitting_return_miss_ = true;
           e.CallIndirect(&miss, 16);
