@@ -92,7 +92,7 @@ they own.
 
 ## Right now
 
-**2026-12-01, build 195 (`claude/xplus-batch1`, Xendroid+ batch 1 on the paint fix) on the Y700.** Gears loads and plays through the benchmark fight with no freeze or crash. Fight window (180 s on): 40.2 fps at 3.93 GHz, 10.23 fps per GHz, longest frame 135 ms, one second with a frame over 100 ms; build 191 made 10.90 fps per GHz. One run only, so no speed-up or slow-down is claimed. The wider window (150 s on) read 46.2 fps, 11.32 fps per GHz. Not yet checked: the Fable II stall points and a 100% stwcx. spin, which need the owner to play. Build 195 is installed with play.toml restored.
+**2026-12-01, build 195 (`claude/xplus-batch1`, Xendroid+ batch 1 on the paint fix) on the Y700.** Gears loads and plays through the benchmark fight with no freeze or crash. Fight window (180 s on): 40.2 fps at 3.93 GHz, 10.23 fps per GHz, longest frame 135 ms, one second with a frame over 100 ms; build 191 made 10.90 fps per GHz. One run only, so no speed-up or slow-down is claimed. The wider window (150 s on) read 46.2 fps, 11.32 fps per GHz. Fable II then crashed after about 3 minutes of play with "Overflowed stackpoints" (a64 backend FatalError, Guest CPU 0); the same crash is in an earlier Fable run on the Y700 at frame 4269, so it predates batch 1. Neither Fable stall point was reached. Fable also takes 42 s to its first frame because its busy guest thread runs on cores 0 to 5 at 384 MHz while the big cores idle. Build 195 is installed with play.toml restored.
 
 
 - **2026-12-01, desktop: `claude/merge-1124` at `25c98e7`, build 191 (run id 46639039087) installed on the Legion Y700 (HAE02GC6). The presenter no longer rebuilds its final paint pipeline every frame; Gears fight +14% fps per GHz, measured.**
@@ -1415,7 +1415,7 @@ build locally and use adb; the device etiquette in upstream's own
 
 ## Session log
 
-- 2026-12-01: build 195 (Xendroid+ batch 1) benched on the Y700, Gears fight 10.23 fps per GHz against 10.90 on 191 (one run); Fable untested.
+- 2026-12-01: build 195 (Xendroid+ batch 1) benched on the Y700, Gears fight 10.23 fps per GHz against 10.90 on 191 (one run); Fable played on 195: crashed at frame 5692 (about 3 min of play) with the a64 FatalError "Overflowed stackpoints" on Guest CPU 0 (SIGABRT; a64_max_stackpoints 65536, so a push without a pop, not depth). Not new to batch 1: an earlier Fable run on the Y700 (log history copied into run148/*/profile/xe.log, line 32836) died the same way at frame 4269. Also: 42 s from launch to Fable's first frame, the busy guest thread G0 sat on cores 0 to 5 at 384 MHz while cores 6 and 7 idled (logs in device-logs/y700-195-fable/).
 
 Newest first. One or two lines each: what changed, what was verified.
 
