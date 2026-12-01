@@ -92,6 +92,9 @@ they own.
 
 ## Right now
 
+**Open, carried so it is not lost: Gears of War shadows (whole triangles fully lit or fully dark).** Screenshot `device-logs/gpu-lighting/Screenshot_2026-11-14-23-37-20-595.jpg` on the owner's PC. `claude/gpu-correct` (notes `boosted/notes/gpu-correct.md`, section "Gears of War: triangles fully lit or fully dark") made the placeholder vertex interpreters depth-invariant with the real pipelines (`invariant gl_Position`, `precise`), its most likely cause. That is merged into merge-1124, present-thread, global-lock and xplus-batch1, so builds 191 to 207 all have it, but it has never been checked on a device. To do: the owner looks at the same Gears spot; if still wrong, the A/Bs the notes list (`gamma_render_target_as_unorm16 = false`, `kernel_display_gamma_type = 1`, `value_convert_7e3_8888_reuse = false`).
+
+
 **2026-12-01, build 195 (`claude/xplus-batch1`, Xendroid+ batch 1 on the paint fix) on the Y700.** Gears loads and plays through the benchmark fight with no freeze or crash. Fight window (180 s on): 40.2 fps at 3.93 GHz, 10.23 fps per GHz, longest frame 135 ms, one second with a frame over 100 ms; build 191 made 10.90 fps per GHz. One run only, so no speed-up or slow-down is claimed. The wider window (150 s on) read 46.2 fps, 11.32 fps per GHz. Fable II then crashed after about 3 minutes of play with "Overflowed stackpoints" (a64 backend FatalError, Guest CPU 0); the same crash is in an earlier Fable run on the Y700 at frame 4269, so it predates batch 1. Neither Fable stall point was reached. Fable also takes 42 s to its first frame because its busy guest thread runs on cores 0 to 5 at 384 MHz while the big cores idle. Build 195 is installed with play.toml restored.
 
 
