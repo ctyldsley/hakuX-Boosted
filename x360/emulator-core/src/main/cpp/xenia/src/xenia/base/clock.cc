@@ -104,6 +104,12 @@ std::atomic<uint64_t> counter_den_{1};
 uint64_t CounterGuestTicks(uint64_t host, uint64_t host0, uint64_t guest0,
                            uint64_t num, uint64_t den) {
   const uint64_t delta = host > host0 ? host - host0 : 0;
+  // (A 64-bit product fits for years of uptime; the 128-bit division is a
+  // library call.)
+  uint64_t product;
+  if (!__builtin_mul_overflow(delta, num, &product)) {
+    return guest0 + product / den;
+  }
   return guest0 + static_cast<uint64_t>(
                       static_cast<unsigned __int128>(delta) * num / den);
 }

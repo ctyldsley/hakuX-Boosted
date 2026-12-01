@@ -8,6 +8,8 @@
  */
 
 #include <sys/time.h>
+
+#include <algorithm>
 #ifdef __APPLE__
 #include <mach/mach_time.h>
 #endif
@@ -76,10 +78,10 @@ uint64_t Clock::QueryHostUptimeMillis() {
   // made from, read here without the vDSO call and its retry loop. Only ever
   // compared with itself (deadlines), so its different origin is harmless.
   if (cvars::clock_lockfree_counter) {
-    static const uint64_t frequency = host_tick_frequency_raw();
-    return static_cast<uint64_t>(
-        static_cast<unsigned __int128>(host_tick_count_raw()) * 1000 /
-        frequency);
+    // (Counter frequencies are whole kilohertz: 19.2 MHz, 24 MHz, 1 GHz.)
+    static const uint64_t ticks_per_ms =
+        std::max<uint64_t>(host_tick_frequency_raw() / 1000, 1);
+    return host_tick_count_raw() / ticks_per_ms;
   }
 #endif
   return host_tick_count_platform() * 1000 / host_tick_frequency_platform();
