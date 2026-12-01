@@ -92,6 +92,9 @@ they own.
 
 ## Right now
 
+**2026-12-01, build 195 (`claude/xplus-batch1`, Xendroid+ batch 1 on the paint fix) on the Y700.** Gears loads and plays through the benchmark fight with no freeze or crash. Fight window (180 s on): 40.2 fps at 3.93 GHz, 10.23 fps per GHz, longest frame 135 ms, one second with a frame over 100 ms; build 191 made 10.90 fps per GHz. One run only, so no speed-up or slow-down is claimed. The wider window (150 s on) read 46.2 fps, 11.32 fps per GHz. Not yet checked: the Fable II stall points and a 100% stwcx. spin, which need the owner to play. Build 195 is installed with play.toml restored.
+
+
 - **2026-12-01, desktop: `claude/merge-1124` at `25c98e7`, build 191 (run id 46639039087) installed on the Legion Y700 (HAE02GC6). The presenter no longer rebuilds its final paint pipeline every frame; Gears fight +14% fps per GHz, measured.**
   - **Found with `log_gpu_waits` (`57c7e2c`, default off):** each host fence wait is tagged with a site and logged once a second per thread. On build 189 the GPU command thread slept about 39% of the Gears fight, almost all in the presenter's "paint pipeline" wait: upstream never sets `swapchain_effect_pipeline.swapchain_format`, so every frame it waited for the previous paint, destroyed the pipeline and compiled it again.
   - **Fix (`25c98e7`, `vulkan_presenter.cc`, no setting):** record the format the pipeline was made for. Listed in `ARCHITECTURE.md`.
@@ -1411,6 +1414,8 @@ build locally and use adb; the device etiquette in upstream's own
   device before passing a build on.
 
 ## Session log
+
+- 2026-12-01: build 195 (Xendroid+ batch 1) benched on the Y700, Gears fight 10.23 fps per GHz against 10.90 on 191 (one run); Fable untested.
 
 Newest first. One or two lines each: what changed, what was verified.
 
