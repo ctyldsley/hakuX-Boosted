@@ -103,3 +103,51 @@ divided by draws), against each other at the same clock:
   the screenshots). GAME_COMPAT.md says it must stay off on Qualcomm's own driver, which reads
   zeros through dynamic-offset uniform descriptors; this fork loads Turnip. Every config on the
   device lists the option, so turning it on is a config change for the owner.
+
+### Build 204 (`5936a8b`: all four changes), bench-waits
+
+The tablet heats over back-to-back runs (big cores fall from 3.85 to 2.85 GHz and GPU time
+per frame rises from 19 to 21 ms), and waiting for the battery to cool to 32 °C did not stop
+it. So read each row with its clock.
+
+| Run | present thread | big cores | fps | GPU thread on a core | per draw | GPU work a frame |
+|---|---|---|---|---|---|---|
+| build 191 baseline | (none) | 3.72 GHz | 41.2 | 744 ms/s | 2.88 µs | 18.4 ms |
+| 204 a | on | 3.85 GHz | 39.3 | 692 ms/s | 2.69 µs | 18.9 ms |
+| 204 nopt2 (cooled first) | off | 3.43 GHz | 37.6 | 695 ms/s | 2.84 µs | 19.2 ms |
+| 204 b | on | 2.88 GHz | 33.6 | 687 ms/s | 3.01 µs | 21.2 ms |
+| 204 nopt | off | 2.88 GHz | 31.6 | 650 ms/s | 3.35 µs | 21.7 ms |
+| 204 c (cooled first) | on | 2.85 GHz | 36.0 | 742 ms/s | 3.02 µs | 20.1 ms |
+
+- No frame rate gain over build 191 was measured. The fight is now held by the GPU: about
+  19 ms of GPU work a frame at the coolest, gpubusy 80 to 84%, and with the present thread on
+  the submit-to-fence time rises from 20 to 32 ms (work queues for the GPU instead of the GPU
+  waiting for work).
+- The present thread at a matched clock (b against nopt, 2.88 GHz): 33.6 against 31.6 fps,
+  one pair. Swap time on the GPU command thread halves in the fight (about 10 ms a second
+  against 20) and falls from about 500 to about 200 ms a second in the death menu.
+
+In-fight profile of build 204 (`y700-204-fightprof`, same method as section 2; tablet hot,
+2.87 GHz, 30.9 fps with the profiler), GPU Commands thread, against build 191:
+
+| | build 191 | build 204 |
+|---|---|---|
+| `xe_global_mutex::lock_slow` | 10.85% | 1.59% |
+| `GetPendingZPDSlot` (self) | 3.43% | 0.15% |
+| `BeginZPDReport` (with children) | 3.69% | 1.19% |
+| `queueBuffer` | 3.90% | none (on the present thread) |
+| Waiting for guest commands | 29.6% | 23.3% |
+| `LookAheadRange` (self) | 2.17% | 2.98% |
+
+The lock, ZPD and present changes removed what they aimed at. The look-ahead mask did not
+help: the walk's cost is its reads, not the division.
+
+## 6. What next for the GPU side
+
+The thread that feeds the GPU now has room; the GPU does not. The main scene pass is about
+1.3 µs of GPU time a draw at about 6,400 draws a frame, so the lever is the GPU's cost per
+draw (state and descriptor changes as Turnip emits them), and finding it needs the GPU's own
+counters: Turnip's perf sampler (`turnip_perf_sampler`, see
+`x360/docs/gw-gpu-bottleneck-investigation.md`) needs an instrumented Turnip build for the
+Adreno 830. Tiled (GMEM) rendering stays off for this title (section 4).
+`vulkan_dynamic_constant_buffers = true` is a measured, config-only saving on the CPU side.

@@ -242,6 +242,7 @@ XenDroid (`x360/`): search for `hakuX-Boosted:`. At the time of writing:
 | `xenia/gpu/vulkan/vulkan_command_processor.cc` (`IssueDraw`) | No global lock held around the vertex buffer `RequestRange` loop: `RequestRange` already checks the valid bits without the lock and locks only to upload. The hoisted lock made the GPU command thread wait for guest CPU threads on every draw (about 10% of its time in the Gears fight, `boosted/notes/present-thread.md`) |
 | `xenia/gpu/command_processor.cc`, `.h` (`zpd_slot_report_handles_`) | `GetPendingZPDSlot` looks only at the reports made for that slot (an index by slot base, pruned as it is read) instead of scanning every live occlusion report on each BEGIN |
 | `xenia/ui/vulkan/vulkan_presenter.cc`, `.h` (`PresentThread`, `vulkan_present_thread`, default on) | `vkQueuePresentKHR` runs on a thread of its own, one present at a time; the painting thread waits for it before the next acquire or any swapchain retirement and handles its result one frame late. On Android the present's `queueBuffer` (a binder call to SurfaceFlinger and the EGL throttle) cost the GPU command thread about 4% in the Gears fight (`boosted/notes/present-thread.md`) |
+| `xenia/gpu/command_processor.cc` (`LookAheadRange`) | The look-ahead walk of the primary ring wraps its index with a mask (the ring is a power of two in size) instead of a division per word read; the walk is 2.2% of the GPU command thread in the Gears fight |
 
 ## Taking a newer hakuX
 
