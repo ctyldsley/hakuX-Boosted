@@ -12,9 +12,12 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -279,6 +282,40 @@ class VulkanPresenter final : public Presenter {
     }
   }
 
+  // hakuX-Boosted: vkQueuePresentKHR on a thread of its own (the
+  // vulkan_present_thread cvar), so the thread that paints the guest output
+  // (the GPU command thread on Android) does not wait in Android's
+  // queueBuffer: its binder call to SurfaceFlinger and its throttle on the
+  // previous frame's fence. One present at a time; Wait() for it before
+  // anything else uses the swapchain.
+  class PresentThread {
+   public:
+    explicit PresentThread(VulkanDevice* vulkan_device);
+    ~PresentThread();
+    PresentThread(const PresentThread&) = delete;
+    PresentThread& operator=(const PresentThread&) = delete;
+    // Waits for the present in flight, if any, and returns its result, or
+    // VK_SUCCESS if there was none since the last call.
+    VkResult Wait();
+    void Present(uint32_t queue_family, VkSwapchainKHR swapchain,
+                 uint32_t image_index, VkSemaphore wait_semaphore);
+
+   private:
+    void ThreadMain();
+
+    VulkanDevice* vulkan_device_;
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    bool pending_ = false;
+    bool quit_ = false;
+    VkResult result_ = VK_SUCCESS;
+    uint32_t queue_family_ = UINT32_MAX;
+    VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
+    uint32_t image_index_ = 0;
+    VkSemaphore wait_semaphore_ = VK_NULL_HANDLE;
+    std::thread thread_;
+  };
+
   struct PaintContext {
     class Submission {
      public:
@@ -442,6 +479,9 @@ class VulkanPresenter final : public Presenter {
     std::vector<VkImage> swapchain_images;
     std::vector<SwapchainFramebuffer> swapchain_framebuffers;
     std::vector<VkSemaphore> swapchain_image_present_semaphores;
+
+    // hakuX-Boosted: created at the first present with vulkan_present_thread.
+    std::unique_ptr<PresentThread> present_thread;
   };
 
   explicit VulkanPresenter(HostGpuLossCallback host_gpu_loss_callback,
