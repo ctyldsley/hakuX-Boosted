@@ -104,7 +104,20 @@ struct A64BackendContext {
   // bit 1 = got reserve
   unsigned int flags;
   unsigned int Ox1000;  // constant 0x1000
+  // hakuX-Boosted: log_resolve_calls. The guest address of the function
+  // whose return missed its caller, written by that function's return-miss
+  // tail just before it goes to the resolve thunk (only in functions
+  // translated with the setting on).
+  uint32_t return_miss_from;
+  // hakuX-Boosted: a64_resolve_cache. This thread's answers to
+  // ResolveFunction's lookups (see ResolveCache in a64_backend.cc),
+  // allocated on first use and only ever touched by the thread that owns
+  // the context.
+  struct ResolveCache* resolve_cache;
 };
+// ThreadState keeps 256 bytes in front of the guest context for this.
+static_assert(sizeof(A64BackendContext) <= 256,
+              "A64BackendContext must fit ThreadState's 256 bytes");
 
 // Default FPCR for FPU mode (round to nearest, no flush to zero).
 constexpr unsigned int DEFAULT_FPU_FPCR = 0;

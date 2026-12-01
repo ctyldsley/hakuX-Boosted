@@ -403,6 +403,7 @@ void Processor::PreLaunch() {
 bool Processor::AddModule(std::unique_ptr<Module> module) {
   auto global_lock = global_critical_region_.Acquire();
   modules_.push_back(std::move(module));
+  BumpCodeGeneration();  // hakuX-Boosted: a64_resolve_cache
   return true;
 }
 
@@ -424,6 +425,7 @@ void Processor::RemoveModule(const std::string_view name) {
     for (const uint32_t entry : addressed_functions) {
       RemoveFunctionByAddress(entry);
     }
+    BumpCodeGeneration();  // hakuX-Boosted: a64_resolve_cache
   }
 }
 
@@ -478,6 +480,7 @@ std::vector<Function*> Processor::FindFunctionsWithAddress(uint32_t address) {
 
 void Processor::RemoveFunctionByAddress(uint32_t address) {
   entry_table_.Delete(address);
+  BumpCodeGeneration();  // hakuX-Boosted: a64_resolve_cache
 }
 
 // hakuX-Boosted: see the declaration. Called from guest code (icbi, through
@@ -509,6 +512,7 @@ void Processor::InvalidateGuestCode(uint32_t address, uint32_t length) {
   // finds neither and translates afresh.
   const std::vector<Function*> functions = entry_table_.TakeOverlapping(
       address, static_cast<uint32_t>(std::min<uint64_t>(high, 0xFFFFFFFFu)));
+  BumpCodeGeneration();  // hakuX-Boosted: a64_resolve_cache
   static std::atomic<uint32_t> logged{0};
   for (Function* function : functions) {
     if (!function->is_guest()) {
@@ -567,6 +571,10 @@ Function* Processor::ResolveFunction(uint32_t address) {
       }
     }
     status = entry->status = Entry::STATUS_READY;
+    // hakuX-Boosted: a64_resolve_cache. FindFunctionsWithAddress answers
+    // with ready functions only, and translating it may have marked return
+    // sites.
+    BumpCodeGeneration();
   }
   if (status == Entry::STATUS_READY) {
     // Ready to use.

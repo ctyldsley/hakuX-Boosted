@@ -9,8 +9,13 @@
 
 #include "xenia/cpu/backend/a64/a64_backend.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/atomic.h"
@@ -165,6 +170,30 @@ DEFINE_bool(
     "Read once, when the thunks are generated at start-up.",
     "a64");
 
+// hakuX-Boosted: see ResolveCache below.
+DEFINE_bool(
+    a64_resolve_cache, true,
+    "ResolveFunction, which a return to somewhere other than the caller goes "
+    "through (a longjmp, or a return the translated code cannot match with "
+    "its call), keeps per guest thread what it found for each address: "
+    "whether it is a return site and which translated function holds it. "
+    "Every such return otherwise takes the emulator's global lock three "
+    "times, and the GPU command thread holds that lock during draws. The "
+    "answers are dropped whenever a module or a translated function comes or "
+    "goes. False looks everything up every time, as before.",
+    "a64");
+
+// hakuX-Boosted: see NoteResolveCall below.
+DEFINE_bool(
+    log_resolve_calls, false,
+    "Once a second, log how many times translated code went through "
+    "ResolveFunction and why (a non-local return resumed in a live frame, an "
+    "ordinary lookup, a cache hit), and the return misses seen most often: "
+    "which function returned, to where, in which function. Set before "
+    "launch: the function that returned is only known for functions "
+    "translated with it on.",
+    "a64");
+
 namespace xe {
 namespace cpu {
 namespace backend {
@@ -293,6 +322,95 @@ uint64_t FindLandingFrame(uint64_t frame, uint32_t guest_sp, uint32_t fn_start,
   }
   return 0;
 }
+
+// hakuX-Boosted: a64_resolve_cache. What ResolveFunction's first part
+// (the module lookup, the return-site flag and the walk of the entry table,
+// each under the global lock) found for a guest address: the first
+// translated function that holds the address as a return site and that
+// site's host address, or nothing (not a return site, or none to resume in).
+// The rest of ResolveFunction (which frame to land on) depends on the stack
+// and is worked out every time, as before. Direct-mapped, one per guest
+// thread, so no lock: an entry is good while Processor::code_generation()
+// still reads what it read before the lookup.
+struct ResolveCacheEntry {
+  uint32_t guest_address;  // 0: empty (no guest function is at 0)
+  uint32_t generation;
+  A64Function* function;  // null: take the general path
+  uintptr_t host_address;
+};
+struct ResolveCache {
+  static constexpr uint32_t kEntries = 1024;
+  ResolveCacheEntry entries[kEntries];
+};
+
+namespace {
+// hakuX-Boosted: log_resolve_calls.
+struct ResolveCallLog {
+  std::mutex mutex;
+  uint64_t window_start_ms = 0;
+  uint64_t landed = 0;
+  uint64_t general = 0;
+  uint64_t cache_hits = 0;
+  // (returning function << 32 | target) -> count, and the landing function.
+  std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>> misses;
+};
+ResolveCallLog& resolve_call_log() {
+  static ResolveCallLog* log = new ResolveCallLog();
+  return *log;
+}
+
+// landing_function: the function a non-local return resumed in, or 0 for
+// the general path. from: the function whose return missed (0 when not
+// known: not a return, or translated with the setting off).
+void NoteResolveCall(bool cache_hit, uint32_t from, uint32_t target,
+                     uint32_t landing_function) {
+  auto& log = resolve_call_log();
+  std::lock_guard<std::mutex> lock(log.mutex);
+  if (landing_function) {
+    ++log.landed;
+  } else {
+    ++log.general;
+  }
+  if (cache_hit) {
+    ++log.cache_hits;
+  }
+  if (from || landing_function) {
+    auto& slot = log.misses[(uint64_t(from) << 32) | target];
+    ++slot.first;
+    slot.second = landing_function;
+  }
+  const uint64_t now = Clock::QueryHostUptimeMillis();
+  if (!log.window_start_ms) {
+    log.window_start_ms = now;
+    return;
+  }
+  const uint64_t elapsed = now - log.window_start_ms;
+  if (elapsed < 1000) {
+    return;
+  }
+  std::vector<std::pair<uint64_t, std::pair<uint64_t, uint32_t>>> top(
+      log.misses.begin(), log.misses.end());
+  const size_t shown = std::min<size_t>(top.size(), 8);
+  std::partial_sort(top.begin(), top.begin() + shown, top.end(),
+                    [](const auto& a, const auto& b) {
+                      return a.second.first > b.second.first;
+                    });
+  std::string line = fmt::format(
+      "ResolveFunction in {} ms: {} non-local returns landed in a live "
+      "frame, {} lookups through the general path, {} answered from the "
+      "cache; {} distinct (from, to); most often:",
+      elapsed, log.landed, log.general, log.cache_hits, top.size());
+  for (size_t i = 0; i < shown; ++i) {
+    line += fmt::format(" from {:08X} to {:08X} in {:08X} x{};",
+                        uint32_t(top[i].first >> 32), uint32_t(top[i].first),
+                        top[i].second.second, top[i].second.first);
+  }
+  XELOGI("{}", line);
+  log.window_start_ms = now;
+  log.landed = log.general = log.cache_hits = 0;
+  log.misses.clear();
+}
+}  // namespace
 
 // hakuX-Boosted: a return to a return site inside a function for which the
 // call records name no landing frame. In a title that can be a jump that is
@@ -1114,142 +1232,189 @@ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
   auto thread_state = guest_context->thread_state;
   assert_not_zero(target_address);
 
+  auto* processor = thread_state->processor();
+  auto* backend = static_cast<A64Backend*>(processor->backend());
+  auto* backend_context = backend->BackendContextForGuestContext(guest_context);
+  // hakuX-Boosted: log_resolve_calls.
+  const bool log_calls = cvars::log_resolve_calls;
+  uint32_t miss_from = 0;
+  if (log_calls) {
+    miss_from = backend_context->return_miss_from;
+    backend_context->return_miss_from = 0;
+  }
+  bool cache_hit = false;
+
   // Longjmp re-entry: resume inside an existing function frame instead of
   // re-running its prolog. Mirrors x64_emitter.cc::ResolveFunction.
-  auto* processor = thread_state->processor();
   if (cvars::a64_enable_host_guest_stack_synchronization &&
       target_address <= 0xFFFFFFFFu) {
-    auto* module_for_address =
-        processor->LookupModule(static_cast<uint32_t>(target_address));
-    auto* xexmod = dynamic_cast<XexModule*>(module_for_address);
-    // hakuX-Boosted: a raw module keeps its return sites too (see
-    // RawModule::MarkReturnSite), so that the instruction tests can make a
-    // non-local return.
-    bool is_return_site = false;
-    if (xexmod) {
-      InfoCacheFlags* flags = xexmod->GetInstructionAddressFlags(
-          static_cast<uint32_t>(target_address));
-      is_return_site = flags && flags->is_return_site;
-    } else if (auto* rawmod = dynamic_cast<RawModule*>(module_for_address)) {
-      is_return_site =
-          rawmod->IsReturnSite(static_cast<uint32_t>(target_address));
+    const uint32_t target = static_cast<uint32_t>(target_address);
+    // hakuX-Boosted: a64_resolve_cache. The first translated function that
+    // holds the target as a return site, and the site's host address; or
+    // none. Looked up under the global lock only when this thread's cache
+    // has no current answer.
+    A64Function* afunc = nullptr;
+    uintptr_t host_address = 0;
+    bool known = false;
+    ResolveCacheEntry* cached = nullptr;
+    uint32_t generation = 0;
+    if (cvars::a64_resolve_cache) {
+      if (!backend_context->resolve_cache) {
+        backend_context->resolve_cache = new ResolveCache();
+      }
+      // (Read before the lookup: a change made during it bumps the number,
+      // and the answer stored below is then never used.)
+      generation = processor->code_generation();
+      cached = &backend_context->resolve_cache
+                    ->entries[(target >> 2) & (ResolveCache::kEntries - 1)];
+      if (cached->guest_address == target &&
+          cached->generation == generation) {
+        afunc = cached->function;
+        host_address = cached->host_address;
+        known = true;
+        cache_hit = true;
+      }
     }
-    {
+    if (!known) {
+      auto* module_for_address = processor->LookupModule(target);
+      auto* xexmod = dynamic_cast<XexModule*>(module_for_address);
+      // hakuX-Boosted: a raw module keeps its return sites too (see
+      // RawModule::MarkReturnSite), so that the instruction tests can make
+      // a non-local return.
+      bool is_return_site = false;
+      if (xexmod) {
+        InfoCacheFlags* flags = xexmod->GetInstructionAddressFlags(target);
+        is_return_site = flags && flags->is_return_site;
+      } else if (auto* rawmod = dynamic_cast<RawModule*>(module_for_address)) {
+        is_return_site = rawmod->IsReturnSite(target);
+      }
       if (is_return_site) {
-        uintptr_t host_address = 0;
-        for (auto* entry : processor->FindFunctionsWithAddress(
-                 static_cast<uint32_t>(target_address))) {
-          auto* afunc = static_cast<A64Function*>(entry);
-          host_address = afunc->MapGuestAddressToMachineCode(
-              static_cast<uint32_t>(target_address));
-          if (host_address &&
-              afunc->machine_code() !=
-                  reinterpret_cast<const uint8_t*>(host_address)) {
-            // hakuX-Boosted: a function that keeps guest registers in host
-            // registers is resumed through the return site's stub, which
-            // reads them back from the context (current here: whoever
-            // jumped wrote its own back before leaving) and then joins the
-            // ordinary return-site code. A return site without a stub is
-            // not resumed in place: the general path below translates from
-            // that address, as it does when the function is not found.
-            if (afunc->has_pinned_guest_registers()) {
-              const uintptr_t stub_address = afunc->MapPinnedResumeAddress(
-                  static_cast<uint32_t>(target_address));
-              if (!stub_address) {
-                XELOGW(
-                    "A64: return site {:08X} in {:08X} has pinned guest "
-                    "registers and no resume stub; resolving it as a function",
-                    static_cast<uint32_t>(target_address), afunc->address());
-                break;
-              }
-              host_address = stub_address;
-            }
-            auto* backend = static_cast<A64Backend*>(processor->backend());
-            auto* backend_context =
-                backend->BackendContextForGuestContext(guest_context);
-            const int chain = A64Emitter::frame_chain();
-            uint64_t chain_landing = 0;
-            if (chain) {
-              // hakuX-Boosted: a64_frame_chain.
-              chain_landing = FindLandingFrame(
-                  backend_context->resolve_frame,
-                  static_cast<uint32_t>(guest_context->r[1]),
-                  afunc->address(), afunc->end_address());
-            }
-            if (chain == 1) {
-              if (!chain_landing) {
-                NoteUnconfirmedLanding(static_cast<uint32_t>(target_address),
-                                       afunc->address());
-                break;  // not confirmed: the general path, as with depth 0
-              }
-              backend_context->pending_resume_frame = chain_landing;
-              backend_context->pending_resume_address = host_address;
-              compiler::translation_stats.longjmp_landing_frames.fetch_add(
-                  1, std::memory_order_relaxed);
-              if (afunc->has_pinned_guest_registers()) {
-                compiler::translation_stats.pin_resume_entries.fetch_add(
-                    1, std::memory_order_relaxed);
-              }
-              return reinterpret_cast<uint64_t>(
-                  backend->frame_chain_resume_helper());
-            }
-            uint32_t sync_depth = 0;
-            if (cvars::a64_longjmp_resume_live_frame) {
-              // hakuX-Boosted: see FindLandingStackpointDepth.
-              sync_depth = FindLandingStackpointDepth(
-                  backend_context->stackpoints,
-                  backend_context->current_stackpoint_depth,
-                  static_cast<uint32_t>(guest_context->r[1]),
-                  afunc->address(), afunc->end_address());
-              if (sync_depth != 0) {
-                compiler::translation_stats.longjmp_landing_frames.fetch_add(
-                    1, std::memory_order_relaxed);
-              } else {
-                NoteUnconfirmedLanding(static_cast<uint32_t>(target_address),
-                                       afunc->address());
-              }
-            }
-            if (chain == 2) {
-              // hakuX-Boosted: a64_frame_chain_verify. The array's
-              // confirmed answer and the chain's have to be the same frame
-              // (or both none).
-              const uint64_t array_landing =
-                  sync_depth ? backend_context->stackpoints[sync_depth - 1]
-                                   .host_stack_
-                             : 0;
-              if (array_landing != chain_landing) {
-                compiler::translation_stats.frame_chain_mismatches.fetch_add(
-                    1, std::memory_order_relaxed);
-                XELOGE(
-                    "a64_frame_chain_verify: return to {:08X} in {:08X}, "
-                    "r1 {:08X}: the array says frame {:016X}, the chain "
-                    "{:016X}",
-                    static_cast<uint32_t>(target_address), afunc->address(),
-                    static_cast<uint32_t>(guest_context->r[1]),
-                    array_landing, chain_landing);
-              }
-            }
-            if (sync_depth == 0) {
-              sync_depth = FindStackpointSyncDepth(
-                  backend_context->stackpoints,
-                  backend_context->current_stackpoint_depth,
-                  static_cast<uint32_t>(guest_context->r[1]));
-            }
-            if (sync_depth != 0) {
-              backend_context->pending_stackpoint_sync_depth = sync_depth;
-              if (afunc->has_pinned_guest_registers()) {  // hakuX-Boosted
-                compiler::translation_stats.pin_resume_entries.fetch_add(
-                    1, std::memory_order_relaxed);
-              }
-              return host_address;
-            }
+        for (auto* entry : processor->FindFunctionsWithAddress(target)) {
+          auto* candidate = static_cast<A64Function*>(entry);
+          const uintptr_t mapped =
+              candidate->MapGuestAddressToMachineCode(target);
+          if (mapped && candidate->machine_code() !=
+                            reinterpret_cast<const uint8_t*>(mapped)) {
+            afunc = candidate;
+            host_address = mapped;
             break;
           }
         }
       }
+      if (cached) {
+        cached->guest_address = target;
+        cached->generation = generation;
+        cached->function = afunc;
+        cached->host_address = host_address;
+      }
+    }
+    // (A break leaves for the general path below.)
+    while (afunc) {
+      // hakuX-Boosted: a function that keeps guest registers in host
+      // registers is resumed through the return site's stub, which reads
+      // them back from the context (current here: whoever jumped wrote its
+      // own back before leaving) and then joins the ordinary return-site
+      // code. A return site without a stub is not resumed in place: the
+      // general path below translates from that address, as it does when
+      // the function is not found.
+      if (afunc->has_pinned_guest_registers()) {
+        const uintptr_t stub_address = afunc->MapPinnedResumeAddress(target);
+        if (!stub_address) {
+          XELOGW(
+              "A64: return site {:08X} in {:08X} has pinned guest "
+              "registers and no resume stub; resolving it as a function",
+              target, afunc->address());
+          break;
+        }
+        host_address = stub_address;
+      }
+      const int chain = A64Emitter::frame_chain();
+      uint64_t chain_landing = 0;
+      if (chain) {
+        // hakuX-Boosted: a64_frame_chain.
+        chain_landing = FindLandingFrame(
+            backend_context->resolve_frame,
+            static_cast<uint32_t>(guest_context->r[1]), afunc->address(),
+            afunc->end_address());
+      }
+      if (chain == 1) {
+        if (!chain_landing) {
+          NoteUnconfirmedLanding(target, afunc->address());
+          break;  // not confirmed: the general path, as with depth 0
+        }
+        backend_context->pending_resume_frame = chain_landing;
+        backend_context->pending_resume_address = host_address;
+        compiler::translation_stats.longjmp_landing_frames.fetch_add(
+            1, std::memory_order_relaxed);
+        if (afunc->has_pinned_guest_registers()) {
+          compiler::translation_stats.pin_resume_entries.fetch_add(
+              1, std::memory_order_relaxed);
+        }
+        if (log_calls) {
+          NoteResolveCall(cache_hit, miss_from, target, afunc->address());
+        }
+        return reinterpret_cast<uint64_t>(
+            backend->frame_chain_resume_helper());
+      }
+      uint32_t sync_depth = 0;
+      if (cvars::a64_longjmp_resume_live_frame) {
+        // hakuX-Boosted: see FindLandingStackpointDepth.
+        sync_depth = FindLandingStackpointDepth(
+            backend_context->stackpoints,
+            backend_context->current_stackpoint_depth,
+            static_cast<uint32_t>(guest_context->r[1]), afunc->address(),
+            afunc->end_address());
+        if (sync_depth != 0) {
+          compiler::translation_stats.longjmp_landing_frames.fetch_add(
+              1, std::memory_order_relaxed);
+        } else {
+          NoteUnconfirmedLanding(target, afunc->address());
+        }
+      }
+      if (chain == 2) {
+        // hakuX-Boosted: a64_frame_chain_verify. The array's confirmed
+        // answer and the chain's have to be the same frame (or both none).
+        const uint64_t array_landing =
+            sync_depth
+                ? backend_context->stackpoints[sync_depth - 1].host_stack_
+                : 0;
+        if (array_landing != chain_landing) {
+          compiler::translation_stats.frame_chain_mismatches.fetch_add(
+              1, std::memory_order_relaxed);
+          XELOGE(
+              "a64_frame_chain_verify: return to {:08X} in {:08X}, "
+              "r1 {:08X}: the array says frame {:016X}, the chain "
+              "{:016X}",
+              target, afunc->address(),
+              static_cast<uint32_t>(guest_context->r[1]), array_landing,
+              chain_landing);
+        }
+      }
+      if (sync_depth == 0) {
+        sync_depth = FindStackpointSyncDepth(
+            backend_context->stackpoints,
+            backend_context->current_stackpoint_depth,
+            static_cast<uint32_t>(guest_context->r[1]));
+      }
+      if (sync_depth != 0) {
+        backend_context->pending_stackpoint_sync_depth = sync_depth;
+        if (afunc->has_pinned_guest_registers()) {  // hakuX-Boosted
+          compiler::translation_stats.pin_resume_entries.fetch_add(
+              1, std::memory_order_relaxed);
+        }
+        if (log_calls) {
+          NoteResolveCall(cache_hit, miss_from, target, afunc->address());
+        }
+        return host_address;
+      }
+      break;
     }
   }
 
+  if (log_calls) {
+    NoteResolveCall(cache_hit, miss_from,
+                    static_cast<uint32_t>(target_address), 0);
+  }
   auto fn = thread_state->processor()->ResolveFunction(
       static_cast<uint32_t>(target_address));
   if (!fn) {
@@ -1627,6 +1792,8 @@ void A64Backend::DeinitializeBackendContext(void* ctx) {
     delete[] a64_ctx->stackpoints;
     a64_ctx->stackpoints = nullptr;
   }
+  delete a64_ctx->resolve_cache;  // hakuX-Boosted: a64_resolve_cache
+  a64_ctx->resolve_cache = nullptr;
 }
 
 void A64Backend::PrepareForReentry(void* ctx) {
