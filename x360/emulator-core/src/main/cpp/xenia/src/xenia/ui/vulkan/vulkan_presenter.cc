@@ -1852,6 +1852,14 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
                   swapchain_effect, paint_context_.swapchain_render_pass);
           if (swapchain_effect_pipeline.swapchain_pipeline == VK_NULL_HANDLE) {
             guest_output_flow.effect_count = 0;
+          } else {
+            // hakuX-Boosted: record the format the pipeline was made for.
+            // Upstream never set it, so it stayed UNDEFINED and every paint
+            // waited for the previous paint to finish on the GPU, destroyed
+            // the pipeline and compiled it again (about 45% of the GPU
+            // command thread's time in the Gears fight).
+            swapchain_effect_pipeline.swapchain_format =
+                paint_context_.swapchain_render_pass_format;
           }
         }
       }
