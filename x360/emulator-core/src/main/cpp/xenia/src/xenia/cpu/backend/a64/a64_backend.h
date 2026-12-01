@@ -109,6 +109,9 @@ struct A64BackendContext {
   // tail just before it goes to the resolve thunk (only in functions
   // translated with the setting on).
   uint32_t return_miss_from;
+  // ... and the guest return address that function was given (its frame's
+  // GUEST_RET_ADDR), which the return did not match.
+  uint32_t return_miss_expected;
   // hakuX-Boosted: a64_resolve_cache. This thread's answers to
   // ResolveFunction's lookups (see ResolveCache in a64_backend.cc),
   // allocated on first use and only ever touched by the thread that owns

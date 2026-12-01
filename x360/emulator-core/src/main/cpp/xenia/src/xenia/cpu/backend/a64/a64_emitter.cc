@@ -1841,6 +1841,11 @@ void A64Emitter::CallIndirect(const hir::Instr* instr, int reg_index) {
             e.mov(e.w17, e.current_guest_function_);
             e.str(e.w17, ptr(e.x19, static_cast<uint32_t>(offsetof(
                                         A64BackendContext, return_miss_from))));
+            e.ldr(e.w17, ptr(e.sp, static_cast<uint32_t>(
+                                       StackLayout::GUEST_RET_ADDR)));
+            e.str(e.w17,
+                  ptr(e.x19, static_cast<uint32_t>(offsetof(
+                                 A64BackendContext, return_miss_expected))));
           }
           e.emitting_return_miss_ = true;
           e.CallIndirect(&miss, 16);

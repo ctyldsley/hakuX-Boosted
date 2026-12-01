@@ -351,8 +351,16 @@ struct ResolveCallLog {
   uint64_t landed = 0;
   uint64_t general = 0;
   uint64_t cache_hits = 0;
-  // (returning function << 32 | target) -> count, and the landing function.
-  std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>> misses;
+  // (returning function << 32 | target) -> count, the landing function,
+  // the return address the returning function was given, and how many
+  // recorded frames the return skipped (-1: not known).
+  struct Miss {
+    uint64_t count = 0;
+    uint32_t landing = 0;
+    uint32_t expected = 0;
+    int32_t skipped = -1;
+  };
+  std::unordered_map<uint64_t, Miss> misses;
 };
 ResolveCallLog& resolve_call_log() {
   static ResolveCallLog* log = new ResolveCallLog();
@@ -363,7 +371,8 @@ ResolveCallLog& resolve_call_log() {
 // the general path. from: the function whose return missed (0 when not
 // known: not a return, or translated with the setting off).
 void NoteResolveCall(bool cache_hit, uint32_t from, uint32_t target,
-                     uint32_t landing_function) {
+                     uint32_t landing_function, uint32_t expected = 0,
+                     int32_t skipped = -1) {
   auto& log = resolve_call_log();
   std::lock_guard<std::mutex> lock(log.mutex);
   if (landing_function) {
@@ -376,8 +385,10 @@ void NoteResolveCall(bool cache_hit, uint32_t from, uint32_t target,
   }
   if (from || landing_function) {
     auto& slot = log.misses[(uint64_t(from) << 32) | target];
-    ++slot.first;
-    slot.second = landing_function;
+    ++slot.count;
+    slot.landing = landing_function;
+    slot.expected = expected;
+    slot.skipped = skipped;
   }
   const uint64_t now = Clock::QueryHostUptimeMillis();
   if (!log.window_start_ms) {
@@ -388,22 +399,26 @@ void NoteResolveCall(bool cache_hit, uint32_t from, uint32_t target,
   if (elapsed < 1000) {
     return;
   }
-  std::vector<std::pair<uint64_t, std::pair<uint64_t, uint32_t>>> top(
+  std::vector<std::pair<uint64_t, ResolveCallLog::Miss>> top(
       log.misses.begin(), log.misses.end());
   const size_t shown = std::min<size_t>(top.size(), 8);
   std::partial_sort(top.begin(), top.begin() + shown, top.end(),
                     [](const auto& a, const auto& b) {
-                      return a.second.first > b.second.first;
+                      return a.second.count > b.second.count;
                     });
   std::string line = fmt::format(
       "ResolveFunction in {} ms: {} non-local returns landed in a live "
       "frame, {} lookups through the general path, {} answered from the "
-      "cache; {} distinct (from, to); most often:",
+      "cache; {} distinct (from, to); most often (from, to, landing "
+      "function, return address the returning function was given, recorded "
+      "frames skipped):",
       elapsed, log.landed, log.general, log.cache_hits, top.size());
   for (size_t i = 0; i < shown; ++i) {
-    line += fmt::format(" from {:08X} to {:08X} in {:08X} x{};",
+    line += fmt::format(" from {:08X} to {:08X} in {:08X} given {:08X} "
+                        "skipped {} x{};",
                         uint32_t(top[i].first >> 32), uint32_t(top[i].first),
-                        top[i].second.second, top[i].second.first);
+                        top[i].second.landing, top[i].second.expected,
+                        top[i].second.skipped, top[i].second.count);
   }
   XELOGI("{}", line);
   log.window_start_ms = now;
@@ -1238,8 +1253,10 @@ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
   // hakuX-Boosted: log_resolve_calls.
   const bool log_calls = cvars::log_resolve_calls;
   uint32_t miss_from = 0;
+  uint32_t miss_expected = 0;
   if (log_calls) {
     miss_from = backend_context->return_miss_from;
+    miss_expected = backend_context->return_miss_expected;
     backend_context->return_miss_from = 0;
   }
   bool cache_hit = false;
@@ -1351,7 +1368,8 @@ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
               1, std::memory_order_relaxed);
         }
         if (log_calls) {
-          NoteResolveCall(cache_hit, miss_from, target, afunc->address());
+          NoteResolveCall(cache_hit, miss_from, target, afunc->address(),
+                          miss_expected);
         }
         return reinterpret_cast<uint64_t>(
             backend->frame_chain_resume_helper());
@@ -1403,7 +1421,10 @@ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
               1, std::memory_order_relaxed);
         }
         if (log_calls) {
-          NoteResolveCall(cache_hit, miss_from, target, afunc->address());
+          NoteResolveCall(
+              cache_hit, miss_from, target, afunc->address(), miss_expected,
+              int32_t(backend_context->current_stackpoint_depth) -
+                  int32_t(sync_depth));
         }
         return host_address;
       }
@@ -1413,7 +1434,7 @@ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
 
   if (log_calls) {
     NoteResolveCall(cache_hit, miss_from,
-                    static_cast<uint32_t>(target_address), 0);
+                    static_cast<uint32_t>(target_address), 0, miss_expected);
   }
   auto fn = thread_state->processor()->ResolveFunction(
       static_cast<uint32_t>(target_address));
