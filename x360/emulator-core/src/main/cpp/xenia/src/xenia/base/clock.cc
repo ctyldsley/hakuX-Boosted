@@ -164,6 +164,14 @@ void RecomputeGuestTickScalar() {
   // hakuX-Boosted: clock_lockfree_counter. (Also runs with the setting off,
   // and before the settings are read; it costs nothing.)
   CounterReanchorLocked();
+  // With the setting turned off in the config, last_host_tick_count_ was
+  // sampled from the counter at static initialisation, before the config was
+  // read: take it again from the clock the upstream path now uses.
+  static bool upstream_rebased = false;
+  if (!cvars::clock_lockfree_counter && !upstream_rebased) {
+    upstream_rebased = true;
+    last_host_tick_count_ = Clock::QueryHostTickCount();
+  }
 #endif
 }
 
@@ -216,7 +224,13 @@ inline uint64_t QueryGuestSystemTimeOffset() {
 }
 uint64_t Clock::QueryHostTickFrequency() {
 #if XE_CLOCK_RAW_AVAILABLE
-  if (cvars::clock_source_raw) {
+  if (cvars::clock_source_raw
+#ifdef XE_CLOCK_COUNTER_PATH
+      // hakuX-Boosted: clock_lockfree_counter (the stall watchdog's kernel
+      // call ring reads this twice per kernel call).
+      || cvars::clock_lockfree_counter
+#endif
+  ) {
     return host_tick_frequency_raw();
   }
 #endif
@@ -224,7 +238,13 @@ uint64_t Clock::QueryHostTickFrequency() {
 }
 uint64_t Clock::QueryHostTickCount() {
 #if XE_CLOCK_RAW_AVAILABLE
-  if (cvars::clock_source_raw) {
+  if (cvars::clock_source_raw
+#ifdef XE_CLOCK_COUNTER_PATH
+      // hakuX-Boosted: clock_lockfree_counter (the stall watchdog's kernel
+      // call ring reads this twice per kernel call).
+      || cvars::clock_lockfree_counter
+#endif
+  ) {
     return host_tick_count_raw();
   }
 #endif
