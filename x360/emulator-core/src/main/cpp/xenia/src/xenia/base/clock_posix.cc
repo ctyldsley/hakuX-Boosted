@@ -70,6 +70,18 @@ uint64_t Clock::QueryHostSystemTime() {
 }
 
 uint64_t Clock::QueryHostUptimeMillis() {
+#if XE_ARCH_ARM64 && XE_CLOCK_RAW_AVAILABLE && !defined(__APPLE__)
+  // hakuX-Boosted: clock_lockfree_counter. Every yield and wait of the guest
+  // scheduler asks this; the counter is the source CLOCK_MONOTONIC_RAW is
+  // made from, read here without the vDSO call and its retry loop. Only ever
+  // compared with itself (deadlines), so its different origin is harmless.
+  if (cvars::clock_lockfree_counter) {
+    static const uint64_t frequency = host_tick_frequency_raw();
+    return static_cast<uint64_t>(
+        static_cast<unsigned __int128>(host_tick_count_raw()) * 1000 /
+        frequency);
+  }
+#endif
   return host_tick_count_platform() * 1000 / host_tick_frequency_platform();
 }
 
