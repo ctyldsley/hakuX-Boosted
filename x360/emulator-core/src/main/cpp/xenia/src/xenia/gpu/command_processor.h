@@ -530,6 +530,7 @@ class CommandProcessor {
     zpd_slot_sequences_.clear();
     zpd_slot_values_.clear();
     logical_zpd_reports_.clear();
+    zpd_slot_report_handles_.clear();
     fast_zpd_report_cached_values_.clear();
     fake_zpd_sample_count_ = 0;
     querybatch_zpd_sample_count_ = UINT32_MAX;
@@ -589,6 +590,13 @@ class CommandProcessor {
   std::unordered_map<uint32_t, uint64_t> zpd_slot_sequences_;
   std::unordered_map<uint32_t, uint32_t> zpd_slot_values_;
   std::unordered_map<ReportHandle, ZPDReport> logical_zpd_reports_;
+  // hakuX-Boosted: handles of the reports created for each slot base, so
+  // GetPendingZPDSlot looks at that slot's reports only instead of scanning
+  // every live report. A report's slot base never changes after creation.
+  // Handles of reports already erased are pruned lazily by GetPendingZPDSlot,
+  // which runs for a slot before every new report on it.
+  mutable std::unordered_map<uint32_t, std::vector<ReportHandle>>
+      zpd_slot_report_handles_;
   ActiveZPDSegment zpd_active_segment_{};
 
   // Cached delta per END.

@@ -1452,7 +1452,23 @@ CommandProcessor::PendingZPDSlot CommandProcessor::GetPendingZPDSlot(
     uint32_t slot_base, uint32_t end_record) const {
   PendingZPDSlot pending_slot;
 
-  for (const auto& report_pair : logical_zpd_reports_) {
+  // hakuX-Boosted: only this slot's reports (see zpd_slot_report_handles_),
+  // dropping handles of reports that no longer exist.
+  auto slot_handles_it = zpd_slot_report_handles_.find(slot_base);
+  std::vector<ReportHandle>* slot_handles =
+      slot_handles_it != zpd_slot_report_handles_.end()
+          ? &slot_handles_it->second
+          : nullptr;
+  size_t slot_handle_count = slot_handles ? slot_handles->size() : 0;
+  for (size_t slot_handle_index = 0; slot_handle_index < slot_handle_count;) {
+    const ReportHandle handle = (*slot_handles)[slot_handle_index];
+    auto report_it = logical_zpd_reports_.find(handle);
+    if (report_it == logical_zpd_reports_.end()) {
+      (*slot_handles)[slot_handle_index] = (*slot_handles)[--slot_handle_count];
+      continue;
+    }
+    ++slot_handle_index;
+    const auto& report_pair = *report_it;
     const ZPDReport& report = report_pair.second;
     if (!report.ended || report.pending_segments == 0 ||
         report.slot_base != slot_base) {
@@ -1486,6 +1502,14 @@ CommandProcessor::PendingZPDSlot CommandProcessor::GetPendingZPDSlot(
         }
         pending_slot.has_cached_delta = true;
       }
+    }
+  }
+
+  if (slot_handles) {
+    if (slot_handle_count) {
+      slot_handles->resize(slot_handle_count);
+    } else {
+      zpd_slot_report_handles_.erase(slot_handles_it);
     }
   }
 
@@ -1626,6 +1650,7 @@ bool CommandProcessor::BeginZPDReport(uint32_t report_address) {
   }
 
   ZPDReport& logical = logical_zpd_reports_[report_handle];
+  zpd_slot_report_handles_[slot_base].push_back(report_handle);
   logical.slot_base = slot_base;
   logical.slot_sequence_id = slot_sequence_id;
   logical.begin_record = begin_record;

@@ -5452,13 +5452,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     }
 
     if (vfetch_current_queued) {
-      // Pre-acquire the critical region so we're not repeatedly re-acquiring
-      // it in RequestRange - SharedMemory tracks dirty pages and only uploads
-      // what actually changed, making redundant calls cheap under a hoisted
-      // lock.
-      auto shared_memory_request_range_hoisted =
-          global_critical_region::Acquire();
-
+      // hakuX-Boosted: no hoisted global lock here. RequestRange checks the
+      // valid bits without the lock and returns at once when the pages are
+      // already resident (the usual case), and takes the lock itself only
+      // when it must upload. Holding the global lock around the whole loop
+      // made the GPU command thread wait for guest CPU threads on every draw
+      // (about 10% of its time in the Gears fight on the Y700).
       for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
         if (!shared_memory_->RequestRange(vfetch_addresses[i] << 2,
                                           vfetch_sizes[i] << 2)) {
