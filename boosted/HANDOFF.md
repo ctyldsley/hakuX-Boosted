@@ -92,6 +92,21 @@ they own.
 
 ## Right now
 
+**2026-12-01, later: the Fable II stackpoint crash found and fixed in code (`ppc_bl_inside_function_is_call`, default on), not yet built or checked on the device.**
+  - **Cause.** The dumps are in `device-logs/y700-195-fable3` and `y700-195-fable4` on the owner's PC.
+    - The analyser merges several functions into one: 8220D058's range runs to 8220DDA8.
+    - So `bl 0x8220D208` at 8220D118 targets an address inside the function, and upstream turns it into a jump to the label.
+    - The callee's `blr` at 8220D2EC then has a constant LR (8220D11C). Constant propagation folds that into `call.6 sub_8220D11C`, a tail call to a fake function at the return site.
+    - Every return out of that fake function, and out of its callers, misses its frame: 'return to 829C4E20 in 829C47A0 with no landing frame confirmed', 70,051 times, until the 65,536 stackpoints overflow.
+    - The same thing is likely behind Gears' 11k to 40k caller-missed returns a second (global-lock HANDOFF line 100). Not measured.
+  - **Fix.** In `ppc_emit_control.cc` `InstrEmit_branch`, a `bl` into the function's own range (not its start, not `bl $+4`) becomes a call to a function at that address, as PowerPC defines `bl`. Recompilers treat `bl` the same way (see `boosted/notes/recomp-lessons.md`).
+  - **To check on the device:**
+    - Fable past the crash point with `fable-landing.toml`: misses should be near zero.
+    - Gears fps per GHz against build 195.
+    - The next class fix from the notes: a miss returns to a known base and never leaks.
+  - **Gears shadows, checked 2026-12-01 on build 195: still wrong.** The cell intro is very dark, with hard dark shadows. Screenshots are in `device-logs/y700-195-gears-shadows`. The placeholder invariance fix is not enough. Next, the A/Bs below, plus `vulkan_placeholder_interpreter = 0` to rule placeholders in or out.
+  - **The Fable dump config logs every miss**, which made the game run in slow motion while the frame counter read normally. Don't benchmark with it.
+
 **Open, carried so it is not lost: Gears of War shadows (whole triangles fully lit or fully dark).** Screenshot `device-logs/gpu-lighting/Screenshot_2026-11-14-23-37-20-595.jpg` on the owner's PC. `claude/gpu-correct` (notes `boosted/notes/gpu-correct.md`, section "Gears of War: triangles fully lit or fully dark") made the placeholder vertex interpreters depth-invariant with the real pipelines (`invariant gl_Position`, `precise`), its most likely cause. That is merged into merge-1124, present-thread, global-lock and xplus-batch1, so builds 191 to 207 all have it, but it has never been checked on a device. To do: the owner looks at the same Gears spot; if still wrong, the A/Bs the notes list (`gamma_render_target_as_unorm16 = false`, `kernel_display_gamma_type = 1`, `value_convert_7e3_8888_reuse = false`).
 
 

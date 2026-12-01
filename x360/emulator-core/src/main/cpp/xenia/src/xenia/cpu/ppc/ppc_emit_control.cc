@@ -30,6 +30,20 @@ DEFINE_bool(
     "functions translated after it is set.",
     "CPU");
 
+// hakuX-Boosted: see InstrEmit_branch.
+DEFINE_bool(
+    ppc_bl_inside_function_is_call, true,
+    "Translate a bl whose target lies inside the function being translated "
+    "(not its start, not the next instruction) as a call to a function at "
+    "that address, as PowerPC defines bl. Off, it becomes a jump to the "
+    "label, as upstream does: the callee's blr then has a constant LR, "
+    "constant propagation turns it into a tail call to a 'function' at the "
+    "return site, and every later return out of that fake function misses "
+    "its frame (Fable II, 2026-12-01: 70,051 misses until the stackpoints "
+    "overflowed; analyser-merged functions make these calls common). Takes "
+    "effect for functions translated after it is set.",
+    "CPU");
+
 DEFINE_bool(ignore_trap_instructions, true,
             "Generate no code for powerpc trap instructions, can result in "
             "better performance in games that aggressively check with trap.",
@@ -174,7 +188,15 @@ int InstrEmit_branch(PPCHIRBuilder& f, const char* src, uint64_t cia,
     if (nia_value == f.function()->address() && lk) {
       is_recursion = true;
     }
-    Label* label = is_recursion ? NULL : f.LookupLabel(nia_value);
+    // hakuX-Boosted: ppc_bl_inside_function_is_call. A bl into our own range
+    // is a call (usually to a function the analyser merged into this one),
+    // not a jump: as a jump, its blr returns through a fake function at the
+    // return site and leaks a frame on every later return. bl $+4 (reading
+    // the PC) stays a jump.
+    bool internal_call = lk && cvars::ppc_bl_inside_function_is_call &&
+                         nia_value != uint32_t(cia) + 4;
+    Label* label =
+        (is_recursion || internal_call) ? NULL : f.LookupLabel(nia_value);
     if (label) {
       // Branch to label.
       uint32_t branch_flags = 0;
