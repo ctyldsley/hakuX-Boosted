@@ -92,6 +92,13 @@ they own.
 
 ## Right now
 
+- **2026-12-01, desktop: `claude/merge-1124` at `25c98e7`, build 191 (run id 46639039087) installed on the Legion Y700 (HAE02GC6). The presenter no longer rebuilds its final paint pipeline every frame; Gears fight +14% fps per GHz, measured.**
+  - **Found with `log_gpu_waits` (`57c7e2c`, default off):** each host fence wait is tagged with a site and logged once a second per thread. On build 189 the GPU command thread slept about 39% of the Gears fight, almost all in the presenter's "paint pipeline" wait: upstream never sets `swapchain_effect_pipeline.swapchain_format`, so every frame it waited for the previous paint, destroyed the pipeline and compiled it again.
+  - **Fix (`25c98e7`, `vulkan_presenter.cc`, no setting):** record the format the pipeline was made for. Listed in `ARCHITECTURE.md`.
+  - **Measured, Gears fight 180 to 203 s, config `device-logs/y700/cfg/bench-waits.toml`:** build 189 `y700-waits` 40.0 fps at 4.19 GHz (9.54 fps per GHz), longest frame 82 ms; build 191 `y700-paintfix` 41.9 fps at 3.84 GHz (10.90 fps per GHz), longest frame 123 ms (one frame over 100 ms). Paint pipeline waits: 198 log lines before, none after; what is left is non-blocking status polls. The clock fell between runs, so raw fps understates it; the one long frame was not looked into.
+  - **Next leaps, by the same logs:** present and `queueBuffer` on the GPU command thread (about 17%), contention on the global memory lock, parking the delay sled `sub_8222F460`.
+  - The tablet is back on `play.toml` (md5 `5a0a21d4...`, xuid present), app closed.
+
 - **2026-11-24, cloud session: `claude/jit-speed`, cut from `claude/merge-1123` (`bd5d108`), not merged anywhere. The translator's code on a GitHub ARM64 runner: 27% smaller on real compiled programs, 37.5% fewer host instructions and 26.8% less time on twelve workloads; translation itself 32% slower. Nothing run on a phone.** Notes: `boosted/notes/jit-speed.md` (read its "What to measure on the phone" and "The phone's config file" before installing the build).
   - **New workflow `jit-bench.yml`** (`boosted/bench/jit`, `boosted/bench/core/bench_jit.cc`): every push to `claude/jit-**` is built headless beside the branch's base and both translate and run the same PowerPC images: twelve C workloads compiled for `-mcpu=cell` and checked against the host compiler's results, and the eight xsdk titles from the `xsdk-probes` artifact (translated whole, not run). Table of host bytes per PowerPC instruction (4 and 16 KiB pages), translation time, run time and host instructions. Run 2 (id 45297587708) green at `c34e02f`.
   - **Code generation, no setting (same values computed):** `lfs`/`stfs` as one conversion with the NaN case out of line (was 22 and 18 host instructions, now 7); `fcmpu`/`fcmpo` with one `fcmp`; the slow path of every preemption check in one thunk; one copy a function of a return that misses its caller. **Scheduler checks, no setting:** no backoff site in a loop that walks memory (strlen and the like were taken for waits); no preemption check at the entry of a function that calls nothing.
@@ -1401,6 +1408,9 @@ build locally and use adb; the device etiquette in upstream's own
 ## Session log
 
 Newest first. One or two lines each: what changed, what was verified.
+
+- **2026-12-01 (desktop).** `claude/merge-1124`: `log_gpu_waits` (`57c7e2c`) and the paint pipeline fix (`25c98e7`).
+  Verified on the Y700, build 191: Gears fight 9.54 to 10.90 fps per GHz, paint pipeline waits gone. Not verified: other titles.
 
 - **2026-11-23 (desktop).** `claude/kernel-faults`: the xsdk kernel faults (`boosted/notes/kernel-faults.md`):
   wait-all returns the completing object's index, `PAGE_NOACCESS` reads back, virtual commits and frees move
