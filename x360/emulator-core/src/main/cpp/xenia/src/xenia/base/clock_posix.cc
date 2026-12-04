@@ -8,6 +8,8 @@
  */
 
 #include <sys/time.h>
+
+#include <algorithm>
 #ifdef __APPLE__
 #include <mach/mach_time.h>
 #endif
@@ -70,6 +72,18 @@ uint64_t Clock::QueryHostSystemTime() {
 }
 
 uint64_t Clock::QueryHostUptimeMillis() {
+#if XE_ARCH_ARM64 && XE_CLOCK_RAW_AVAILABLE && !defined(__APPLE__)
+  // hakuX-Boosted: clock_lockfree_counter. Every yield and wait of the guest
+  // scheduler asks this; the counter is the source CLOCK_MONOTONIC_RAW is
+  // made from, read here without the vDSO call and its retry loop. Only ever
+  // compared with itself (deadlines), so its different origin is harmless.
+  if (cvars::clock_lockfree_counter) {
+    // (Counter frequencies are whole kilohertz: 19.2 MHz, 24 MHz, 1 GHz.)
+    static const uint64_t ticks_per_ms =
+        std::max<uint64_t>(host_tick_frequency_raw() / 1000, 1);
+    return host_tick_count_raw() / ticks_per_ms;
+  }
+#endif
   return host_tick_count_platform() * 1000 / host_tick_frequency_platform();
 }
 

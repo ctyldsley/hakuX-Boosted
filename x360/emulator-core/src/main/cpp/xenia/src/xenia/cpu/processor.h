@@ -177,6 +177,16 @@ class Processor {
   Function* LookupFunction(Module* module, uint32_t address);
   Function* ResolveFunction(uint32_t address);
 
+  // hakuX-Boosted: a64_resolve_cache. A number that changes whenever what
+  // LookupModule, a module's return-site flags or FindFunctionsWithAddress
+  // answer for some address can change: a module added or removed, a
+  // function becoming ready, an entry deleted or retired. A caller that read
+  // it before looking something up may keep the answer for as long as it
+  // reads the same number, without taking the global lock again.
+  uint32_t code_generation() const {
+    return code_generation_.load(std::memory_order_acquire);
+  }
+
   bool Execute(ThreadState* thread_state, uint32_t address);
   bool ExecuteRaw(ThreadState* thread_state, uint32_t address);
   uint64_t Execute(ThreadState* thread_state, uint32_t address, uint64_t args[],
@@ -330,6 +340,11 @@ class Processor {
   static constexpr uint32_t kCodePageShift = 12;
   std::unique_ptr<std::atomic<uint32_t>[]> code_pages_;
   std::mutex invalidate_mutex_;
+  // hakuX-Boosted: see code_generation(). Bumped after the change it marks.
+  std::atomic<uint32_t> code_generation_{1};
+  void BumpCodeGeneration() {
+    code_generation_.fetch_add(1, std::memory_order_acq_rel);
+  }
   xe::global_critical_region global_critical_region_;
   ExecutionState execution_state_ = ExecutionState::kPaused;
   std::vector<std::unique_ptr<Module>> modules_;

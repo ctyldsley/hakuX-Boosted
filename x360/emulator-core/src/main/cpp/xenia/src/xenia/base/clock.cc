@@ -9,6 +9,7 @@
 
 #include "xenia/base/clock.h"
 
+#include <atomic>
 #include <mutex>
 
 #include "xenia/base/assert.h"
@@ -29,6 +30,14 @@ DEFINE_bool(clock_source_raw, false,
             "On x64, Use the RDTSC instruction as the time source. Requires "
             "invariant TSC. "
             "On a64, Use the CNTVCT_EL0 register as the time source",
+            "CPU");
+// hakuX-Boosted: clock_lockfree_counter.
+DEFINE_bool(clock_lockfree_counter, true,
+            "On ARM64, compute the guest clock (mftb, KeQueryPerformanceCounter, "
+            "system time) and the host uptime in milliseconds from the CPU's "
+            "virtual counter (CNTVCT_EL0), with no system call and no lock. "
+            "Off: clock_gettime, and a mutex shared by every thread for each "
+            "guest clock read.",
             "CPU");
 
 namespace xe {
@@ -55,10 +64,11 @@ using tick_mutex_type = std::mutex;
 // std::mutex tick_mutex_;
 static tick_mutex_type tick_mutex_;
 
-void RecomputeGuestTickScalar() {
+// The guest-per-host tick ratio for a host clock of host_frequency, with the
+// time scalar applied.
+std::pair<uint64_t, uint64_t> GuestTickRatioFor(uint64_t host_frequency) {
   // Create a rational number with numerator (first) and denominator (second)
-  auto frac =
-      std::make_pair(guest_tick_frequency_, Clock::QueryHostTickFrequency());
+  auto frac = std::make_pair(guest_tick_frequency_, host_frequency);
   // Doing it this way ensures we don't mess up our frequency scaling and
   // precisely controls the precision the guest_time_scalar_ can have.
   if (guest_time_scalar_ > 1.0) {
@@ -70,14 +80,115 @@ void RecomputeGuestTickScalar() {
   }
   // Keep this a rational calculation and reduce the fraction
   reduce_fraction(frac);
+  return frac;
+}
+
+#if XE_ARCH_ARM64 && XE_CLOCK_RAW_AVAILABLE && !XE_COMPILER_MSVC
+// hakuX-Boosted: clock_lockfree_counter. The guest clock as a function of the
+// CPU's virtual counter: guest = guest0 + (counter - host0) * num / den. The
+// anchor moves only when the ratio does (RecomputeGuestTickScalar, under
+// tick_mutex_), and is published with a sequence number, so a reader takes no
+// lock and makes no system call. Every thread computes the same value from
+// the same counter, so the clock stays monotonic across threads, as the
+// upstream accumulator is under its mutex.
+// (last_guest_tick_count_ is not kept on this path: only the x64 back end
+// reads it, through GetGuestTickCountPointer.)
+#define XE_CLOCK_COUNTER_PATH 1
+namespace {
+std::atomic<uint32_t> counter_seq_{0};
+std::atomic<uint64_t> counter_host0_{0};
+std::atomic<uint64_t> counter_guest0_{0};
+std::atomic<uint64_t> counter_num_{0};  // 0: not anchored yet
+std::atomic<uint64_t> counter_den_{1};
+
+uint64_t CounterGuestTicks(uint64_t host, uint64_t host0, uint64_t guest0,
+                           uint64_t num, uint64_t den) {
+  const uint64_t delta = host > host0 ? host - host0 : 0;
+  // (A 64-bit product fits for years of uptime; the 128-bit division is a
+  // library call.)
+  uint64_t product;
+  if (!__builtin_mul_overflow(delta, num, &product)) {
+    return guest0 + product / den;
+  }
+  return guest0 + static_cast<uint64_t>(
+                      static_cast<unsigned __int128>(delta) * num / den);
+}
+
+// Called with tick_mutex_ held.
+void CounterReanchorLocked() {
+  const uint64_t host = Clock::host_tick_count_raw();
+  const uint64_t old_num = counter_num_.load(std::memory_order_relaxed);
+  // Continue from where the clock is now: the old anchor's value at this
+  // instant, or on first use the upstream accumulator's.
+  const uint64_t guest0 =
+      old_num ? CounterGuestTicks(
+                    host, counter_host0_.load(std::memory_order_relaxed),
+                    counter_guest0_.load(std::memory_order_relaxed), old_num,
+                    counter_den_.load(std::memory_order_relaxed))
+              : last_guest_tick_count_;
+  const auto frac = GuestTickRatioFor(Clock::host_tick_frequency_raw());
+  counter_seq_.fetch_add(1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  counter_host0_.store(host, std::memory_order_relaxed);
+  counter_guest0_.store(guest0, std::memory_order_relaxed);
+  counter_den_.store(frac.second, std::memory_order_relaxed);
+  counter_num_.store(frac.first, std::memory_order_relaxed);
+  counter_seq_.fetch_add(1, std::memory_order_release);
+}
+
+uint64_t CounterGuestTickCount() {
+  for (;;) {
+    const uint32_t seq = counter_seq_.load(std::memory_order_acquire);
+    const uint64_t num = counter_num_.load(std::memory_order_relaxed);
+    if (!num) {
+      std::lock_guard<tick_mutex_type> lock(tick_mutex_);
+      if (!counter_num_.load(std::memory_order_relaxed)) {
+        CounterReanchorLocked();
+      }
+      continue;
+    }
+    const uint64_t host0 = counter_host0_.load(std::memory_order_relaxed);
+    const uint64_t guest0 = counter_guest0_.load(std::memory_order_relaxed);
+    const uint64_t den = counter_den_.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if ((seq & 1) || counter_seq_.load(std::memory_order_relaxed) != seq) {
+      continue;
+    }
+    return CounterGuestTicks(Clock::host_tick_count_raw(), host0, guest0, num,
+                             den);
+  }
+}
+}  // namespace
+#endif
+
+void RecomputeGuestTickScalar() {
+  auto frac = GuestTickRatioFor(Clock::QueryHostTickFrequency());
 
   std::lock_guard<tick_mutex_type> lock(tick_mutex_);
   guest_tick_ratio_ = frac;
+#ifdef XE_CLOCK_COUNTER_PATH
+  // hakuX-Boosted: clock_lockfree_counter. (Also runs with the setting off,
+  // and before the settings are read; it costs nothing.)
+  CounterReanchorLocked();
+  // With the setting turned off in the config, last_host_tick_count_ was
+  // sampled from the counter at static initialisation, before the config was
+  // read: take it again from the clock the upstream path now uses.
+  static bool upstream_rebased = false;
+  if (!cvars::clock_lockfree_counter && !upstream_rebased) {
+    upstream_rebased = true;
+    last_host_tick_count_ = Clock::QueryHostTickCount();
+  }
+#endif
 }
 
 // Update the guest timer for all threads.
 // Return a copy of the value so locking is reduced.
 uint64_t UpdateGuestClock() {
+#ifdef XE_CLOCK_COUNTER_PATH
+  if (cvars::clock_lockfree_counter && !cvars::clock_no_scaling) {
+    return CounterGuestTickCount();  // hakuX-Boosted
+  }
+#endif
   uint64_t host_tick_count = Clock::QueryHostTickCount();
 
   if (cvars::clock_no_scaling) {
@@ -119,7 +230,13 @@ inline uint64_t QueryGuestSystemTimeOffset() {
 }
 uint64_t Clock::QueryHostTickFrequency() {
 #if XE_CLOCK_RAW_AVAILABLE
-  if (cvars::clock_source_raw) {
+  if (cvars::clock_source_raw
+#ifdef XE_CLOCK_COUNTER_PATH
+      // hakuX-Boosted: clock_lockfree_counter (the stall watchdog's kernel
+      // call ring reads this twice per kernel call).
+      || cvars::clock_lockfree_counter
+#endif
+  ) {
     return host_tick_frequency_raw();
   }
 #endif
@@ -127,7 +244,13 @@ uint64_t Clock::QueryHostTickFrequency() {
 }
 uint64_t Clock::QueryHostTickCount() {
 #if XE_CLOCK_RAW_AVAILABLE
-  if (cvars::clock_source_raw) {
+  if (cvars::clock_source_raw
+#ifdef XE_CLOCK_COUNTER_PATH
+      // hakuX-Boosted: clock_lockfree_counter (the stall watchdog's kernel
+      // call ring reads this twice per kernel call).
+      || cvars::clock_lockfree_counter
+#endif
+  ) {
     return host_tick_count_raw();
   }
 #endif

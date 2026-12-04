@@ -18,6 +18,7 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/clock.h"  // hakuX-Boosted: FirstRunNowNs
 #include "xenia/base/frame_stats.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -3899,6 +3900,21 @@ void VulkanCommandProcessor::OnShaderPairAhead(
 // (boosted/notes/shader-first-run.md).
 
 uint64_t VulkanCommandProcessor::FirstRunNowNs() {
+#if XE_ARCH_ARM64 && XE_CLOCK_RAW_AVAILABLE && !XE_COMPILER_MSVC
+  // hakuX-Boosted: clock_lockfree_counter. Two of these a draw with
+  // shader_profiling on; steady_clock is a vDSO clock_gettime each time
+  // (about 16% of IssueDraw's own time, build 191). Only ever compared with
+  // itself, so the counter's origin does not matter.
+  if (cvars::clock_lockfree_counter) {
+    // Nanoseconds per tick in 32.32 fixed point: one multiply, no division.
+    static const uint64_t ns_per_tick_32 =
+        (UINT64_C(1000000000) << 32) / Clock::host_tick_frequency_raw();
+    return uint64_t((static_cast<unsigned __int128>(
+                         Clock::host_tick_count_raw()) *
+                     ns_per_tick_32) >>
+                    32);
+  }
+#endif
   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                       std::chrono::steady_clock::now().time_since_epoch())
                       .count());

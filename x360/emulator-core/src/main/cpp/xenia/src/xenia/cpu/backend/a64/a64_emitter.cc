@@ -41,6 +41,7 @@ DECLARE_bool(a64_enable_host_guest_stack_synchronization);
 DECLARE_bool(a64_lean_extern_thunk);
 DECLARE_bool(log_translation_stats);  // hakuX-Boosted
 DECLARE_bool(a64_linked_calls);
+DECLARE_bool(log_resolve_calls);  // hakuX-Boosted
 DECLARE_int32(eliminate_dead_context_stores);
 DECLARE_bool(dead_context_store_verify);
 
@@ -1834,6 +1835,18 @@ void A64Emitter::CallIndirect(const hir::Instr* instr, int reg_index) {
         return_miss_label_ = &NewCachedLabel();
         AddToTail([miss](A64Emitter& e, Label&) {
           e.L(*e.return_miss_label_);
+          if (cvars::log_resolve_calls) {
+            // hakuX-Boosted: which function's return missed, for
+            // ResolveFunction's log (x17 is free here; w16 holds the target).
+            e.mov(e.w17, e.current_guest_function_);
+            e.str(e.w17, ptr(e.x19, static_cast<uint32_t>(offsetof(
+                                        A64BackendContext, return_miss_from))));
+            e.ldr(e.w17, ptr(e.sp, static_cast<uint32_t>(
+                                       StackLayout::GUEST_RET_ADDR)));
+            e.str(e.w17,
+                  ptr(e.x19, static_cast<uint32_t>(offsetof(
+                                 A64BackendContext, return_miss_expected))));
+          }
           e.emitting_return_miss_ = true;
           e.CallIndirect(&miss, 16);
           e.emitting_return_miss_ = false;

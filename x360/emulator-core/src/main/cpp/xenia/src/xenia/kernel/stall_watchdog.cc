@@ -70,6 +70,13 @@ bool g_kernel_call_trace_enabled = false;
 static std::atomic<const char*> g_swap_name{nullptr};
 static std::atomic<uint32_t> g_swap_thread_id{0};
 
+// The host tick as of the watchdog's last wake (about once a second), which
+// the kernel call ring stamps instead of reading the clock twice per call:
+// the watchdog only judges in whole seconds, and a busy game makes tens of
+// thousands of kernel calls a second (the main Gears thread spent 3.8% of
+// its time in KernelCallTraceEnter in the fight, build 200).
+static std::atomic<uint64_t> g_coarse_tick{0};
+
 uint32_t KernelCallTraceEnter(cpu::ppc::PPCContext* ppc_context,
                               const char* name) {
   XThread* thread = XThread::FromContext(ppc_context);
@@ -79,7 +86,7 @@ uint32_t KernelCallTraceEnter(cpu::ppc::PPCContext* ppc_context,
   KernelCallTrace& trace = thread->kernel_call_trace();
   const uint32_t seq = trace.count.load(std::memory_order_relaxed) + 1;
   KernelCallRecord& rec = trace.records[(seq - 1) % KernelCallTrace::kSize];
-  const uint64_t now = Clock::QueryHostTickCount();
+  const uint64_t now = g_coarse_tick.load(std::memory_order_relaxed);
   rec.seq = 0;
   rec.name = name;
   rec.host_tick = now;
@@ -115,7 +122,7 @@ void KernelCallTraceLeave(cpu::ppc::PPCContext* ppc_context, uint32_t seq,
     rec.result = result;
     rec.returned = 1;
   }
-  trace.last_activity_tick.store(Clock::QueryHostTickCount(),
+  trace.last_activity_tick.store(g_coarse_tick.load(std::memory_order_relaxed),
                                  std::memory_order_relaxed);
 }
 
@@ -597,6 +604,7 @@ void Watchdog::Loop() {
     if (stop.load()) {
       break;
     }
+    g_coarse_tick.store(Clock::QueryHostTickCount(), std::memory_order_relaxed);
     Tick();
   }
 }
@@ -736,6 +744,7 @@ void StallWatchdogStart(KernelState* kernel_state) {
   if (!cvars::stall_watchdog) {
     return;
   }
+  g_coarse_tick.store(Clock::QueryHostTickCount(), std::memory_order_relaxed);
   g_kernel_call_trace_enabled = true;
   auto* watchdog = new Watchdog();
   watchdog->kernel_state = kernel_state;
