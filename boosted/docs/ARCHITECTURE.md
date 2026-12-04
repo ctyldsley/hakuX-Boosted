@@ -220,6 +220,7 @@ XenDroid (`x360/`): search for `hakuX-Boosted:`. At the time of writing:
 | `xenia/cpu/compiler/passes/memory_poll_park_pass.cc` | `TryInstrumentLoop` leaves a loop whose load address moves on every pass (a scan) without a backoff site |
 | `xenia/cpu/compiler/passes/preempt_check_injection_pass.cc` | no check at the entry of a function without a call |
 | `xenia/cpu/backend/a64/a64_backend.cc`, `.h`, `a64_emitter.cc` | `EmitPreemptYieldThunk`: the slow path of every preemption check in one thunk |
+| `xenia/cpu/backend/a64/a64_backend.cc` | `log_return_misses` (default off): `ResolveFunction` counts returns resumed on their landing frame by call site and logs the most frequent every five seconds (`NoteReturnMiss`) |
 | `xenia/cpu/backend/a64/a64_emitter.cc`, `.h` | `CallIndirect`: one copy a function of a return that misses the caller's address (`return_miss_label_`) |
 | `xenia/cpu/backend/a64/a64_emitter.cc`, `a64_backend.cc`, `a64_code_cache.cc`, `xenia/cpu/ppc/ppc_emit_alu.cc`, `xenia/cpu/compiler/passes/register_allocation_pass.cc`, `guest_register_pinning_pass.cc`, `dead_context_store_pass.cc` | `claude/jit-speed`: eighteen existing translator settings on by default (`boosted/notes/jit-speed.md` section 3) |
 | `xenia/cpu/ppc/testing/seq_float_nan_moves.s`, `xenia/cpu/ppc/testing/ci/matrix.txt` | tests for the NaN moves; the "before jit-speed's defaults" line |

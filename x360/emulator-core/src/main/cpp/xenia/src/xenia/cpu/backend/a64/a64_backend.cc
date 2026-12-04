@@ -9,8 +9,14 @@
 
 #include "xenia/cpu/backend/a64/a64_backend.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/atomic.h"
@@ -44,8 +50,19 @@
 #include "xenia/cpu/stack_walker.h"
 #include "xenia/cpu/thread_state.h"
 #include "xenia/cpu/xex_module.h"
+#include "xenia/memory.h"
 
 // hakuX-Boosted: see FindLiveStackpointDepth.
+// hakuX-Boosted: see NoteReturnMiss.
+DEFINE_bool(
+    log_return_misses, false,
+    "Count the returns whose target did not match the frame they returned "
+    "from and were resumed on the landing function's frame (the slow path: "
+    "a trip through ResolveFunction each), by call site, and log the twelve "
+    "most frequent every five seconds with the frames each dropped. For "
+    "finding what makes returns miss; costs a lock per miss while on.",
+    "a64");
+
 DEFINE_bool(
     a64_longjmp_resume_live_frame, true,
     "A non-local return (longjmp: a return to a call's return site further "
@@ -311,6 +328,76 @@ void NoteUnconfirmedLanding(uint32_t target, uint32_t function) {
         "with no landing frame confirmed",
         target, function);
   }
+}
+
+// hakuX-Boosted: log_return_misses. A return resumed on its landing frame
+// was a return the compare in the returning function did not recognise.
+// Keyed by the return site and the call before it (a bl's target; 1 for
+// bctrl, 2 for blrl, 0 for anything else), with the frames dropped on the
+// way (1: the callee's own return missed; more: frames were left on the
+// host stack above the callee's).
+void NoteReturnMiss(Memory* memory, uint32_t return_site, uint32_t landing,
+                    uint64_t dropped) {
+  if (!cvars::log_return_misses) {
+    return;
+  }
+  uint32_t callee = 0;
+  if (return_site >= 4) {
+    const uint32_t call = xe::load_and_swap<uint32_t>(
+        memory->TranslateVirtual(return_site - 4));
+    if ((call >> 26) == 18 && (call & 1)) {
+      const int32_t offset = int32_t(call << 6) >> 6 & ~3;
+      callee = ((call & 2) ? 0 : return_site - 4) + uint32_t(offset);
+    } else if (call == 0x4E800421) {
+      callee = 1;
+    } else if (call == 0x4E800021) {
+      callee = 2;
+    }
+  }
+  struct Entry {
+    uint64_t count = 0;
+    uint64_t dropped = 0;
+    uint32_t landing = 0;
+  };
+  static std::mutex mutex;
+  static std::unordered_map<uint64_t, Entry> entries;
+  static uint64_t total = 0;
+  static auto last = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(mutex);
+  auto& e = entries[(uint64_t(callee) << 32) | return_site];
+  ++e.count;
+  e.dropped += dropped;
+  e.landing = landing;
+  ++total;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::seconds(5)) {
+    return;
+  }
+  last = now;
+  std::vector<std::pair<uint64_t, Entry>> top(entries.begin(), entries.end());
+  const size_t n = std::min<size_t>(12, top.size());
+  std::partial_sort(top.begin(), top.begin() + n, top.end(),
+                    [](const auto& a, const auto& b) {
+                      return a.second.count > b.second.count;
+                    });
+  std::string line = fmt::format(
+      "log_return_misses: {} in the last 5 s at {} sites; top:", total,
+      entries.size());
+  for (size_t k = 0; k < n; ++k) {
+    const uint32_t c = uint32_t(top[k].first >> 32);
+    const uint32_t site = uint32_t(top[k].first);
+    const Entry& v = top[k].second;
+    line += fmt::format(" | {} x site {:08X} in {:08X} after {} (frames dropped {:.2f})",
+                        v.count, site, v.landing,
+                        c == 0   ? std::string("other")
+                        : c == 1 ? std::string("bctrl")
+                        : c == 2 ? std::string("blrl")
+                                 : fmt::format("bl {:08X}", c),
+                        double(v.dropped) / double(v.count));
+  }
+  XELOGI("{}", line);
+  entries.clear();
+  total = 0;
 }
 
 // ==========================================================================
@@ -1253,6 +1340,18 @@ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
                                        afunc->address());
                 break;  // not confirmed: the general path, as with depth 0
               }
+              if (cvars::log_return_misses) {  // hakuX-Boosted
+                uint64_t dropped = 0;
+                for (uint64_t f = backend_context->resolve_frame;
+                     f && f != chain_landing && dropped < (1u << 20);
+                     f = *reinterpret_cast<const uint64_t*>(
+                         f + A64Emitter::kFramePreviousOffset)) {
+                  ++dropped;
+                }
+                NoteReturnMiss(processor->memory(),
+                               static_cast<uint32_t>(target_address),
+                               afunc->address(), dropped);
+              }
               backend_context->pending_resume_frame = chain_landing;
               backend_context->pending_resume_address = host_address;
               compiler::translation_stats.longjmp_landing_frames.fetch_add(
@@ -1307,6 +1406,10 @@ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
                   static_cast<uint32_t>(guest_context->r[1]));
             }
             if (sync_depth != 0) {
+              NoteReturnMiss(  // hakuX-Boosted
+                  processor->memory(), static_cast<uint32_t>(target_address),
+                  afunc->address(),
+                  backend_context->current_stackpoint_depth - sync_depth);
               backend_context->pending_stackpoint_sync_depth = sync_depth;
               if (afunc->has_pinned_guest_registers()) {  // hakuX-Boosted
                 compiler::translation_stats.pin_resume_entries.fetch_add(
