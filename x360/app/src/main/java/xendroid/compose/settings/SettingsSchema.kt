@@ -86,7 +86,7 @@ object SettingsSchema {
         SettingsCategory("Kernel", listOf(
             b("Kernel", "staging_mode", "Staging mode", false),
             // Takes effect on the next game launch.
-            b("Kernel", "guest_scheduler", "Guest scheduler (cooperative fibers)", true),
+            b("Kernel", "guest_scheduler", "Guest scheduler (cooperative fibers)", false),
             // Only meaningful with the guest scheduler on.
             i("Kernel", "guest_scheduler_quantum_us", "Guest scheduler quantum (us)", 1000, 250, 8000),
             b("Kernel", "guest_scheduler_stats", "Guest scheduler stats logging", false),
