@@ -16,6 +16,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/platform.h"
+#include "xenia/base/threading.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
 
 #if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
@@ -50,6 +51,13 @@ DEFINE_bool(
     "(3rd priority), which causes waiting for host display vertical sync, but "
     "may present with tearing if frames don't meet the host display refresh "
     "rate.",
+    "Vulkan");
+// hakuX-Boosted: see VulkanPresenter::PresentThread.
+DEFINE_bool(
+    vulkan_present_thread, true,
+    "Present the frame from a thread of its own, so the thread drawing the "
+    "guest output does not wait while the system queues the frame for "
+    "display.",
     "Vulkan");
 #if XE_PLATFORM_MAC
 DEFINE_bool(vulkan_presenter_use_backing_scale, false,
@@ -135,6 +143,80 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
   return true;
 }
 
+VulkanPresenter::PresentThread::PresentThread(VulkanDevice* vulkan_device)
+    : vulkan_device_(vulkan_device) {
+  thread_ = std::thread([this]() { ThreadMain(); });
+}
+
+VulkanPresenter::PresentThread::~PresentThread() {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    quit_ = true;
+  }
+  condition_.notify_all();
+  thread_.join();
+}
+
+VkResult VulkanPresenter::PresentThread::Wait() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  condition_.wait(lock, [this]() { return !pending_; });
+  VkResult result = result_;
+  result_ = VK_SUCCESS;
+  return result;
+}
+
+void VulkanPresenter::PresentThread::Present(uint32_t queue_family,
+                                             VkSwapchainKHR swapchain,
+                                             uint32_t image_index,
+                                             VkSemaphore wait_semaphore) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    assert_false(pending_);
+    queue_family_ = queue_family;
+    swapchain_ = swapchain;
+    image_index_ = image_index;
+    wait_semaphore_ = wait_semaphore;
+    pending_ = true;
+  }
+  condition_.notify_all();
+}
+
+void VulkanPresenter::PresentThread::ThreadMain() {
+  xe::threading::set_name("Vulkan Present");
+  std::unique_lock<std::mutex> lock(mutex_);
+  while (true) {
+    condition_.wait(lock, [this]() { return pending_ || quit_; });
+    if (!pending_) {
+      break;
+    }
+    VkSwapchainKHR swapchain = swapchain_;
+    uint32_t image_index = image_index_;
+    VkSemaphore wait_semaphore = wait_semaphore_;
+    uint32_t queue_family = queue_family_;
+    lock.unlock();
+    VkPresentInfoKHR present_info;
+    present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    present_info.pNext = nullptr;
+    present_info.waitSemaphoreCount = 1;
+    present_info.pWaitSemaphores = &wait_semaphore;
+    present_info.swapchainCount = 1;
+    present_info.pSwapchains = &swapchain;
+    present_info.pImageIndices = &image_index;
+    present_info.pResults = nullptr;
+    VkResult result;
+    {
+      const VulkanDevice::Queue::Acquisition queue_acquisition =
+          vulkan_device_->AcquireQueue(queue_family, 0);
+      result = vulkan_device_->functions().vkQueuePresentKHR(
+          queue_acquisition.queue(), &present_info);
+    }
+    lock.lock();
+    result_ = result;
+    pending_ = false;
+    condition_.notify_all();
+  }
+}
+
 VulkanPresenter::~VulkanPresenter() {
   // Destroy the swapchain after its images are not used for drawing anymore.
   // This is a confusing part in Vulkan, as vkQueuePresentKHR doesn't signal a
@@ -146,6 +228,7 @@ VulkanPresenter::~VulkanPresenter() {
   // and the vkQueuePresentKHR semaphore wait).
   // This will await completion of all paint submissions also.
   paint_context_.DestroySwapchainAndVulkanSurface();
+  paint_context_.present_thread.reset();
 
   // Await completion of the usage of everything before destroying anything
   // (paint submission completion already awaited).
@@ -1357,6 +1440,10 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
 }
 
 VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
+  // hakuX-Boosted: no present of this swapchain may still be in flight.
+  if (present_thread) {
+    present_thread->Wait();
+  }
   if (swapchain != VK_NULL_HANDLE) {
     completion_timeline.AwaitAllSubmissions();
     // Also wait for the presentation queue since vkQueuePresentKHR doesn't
@@ -1515,6 +1602,38 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
   // safe to return early from this function in case of an error.
 
   VkSemaphore acquire_semaphore = paint_submission.acquire_semaphore();
+
+  // hakuX-Boosted: the previous frame's present, if it was given to the
+  // present thread, must be done before the swapchain is used again; its
+  // result is handled here, one frame late.
+  bool previous_present_suboptimal = false;
+  if (paint_context_.present_thread) {
+    const VkResult previous_present_result =
+        paint_context_.present_thread->Wait();
+    switch (previous_present_result) {
+      case VK_SUCCESS:
+        break;
+      case VK_SUBOPTIMAL_KHR:
+        previous_present_suboptimal = true;
+        break;
+      case VK_ERROR_DEVICE_LOST:
+        XELOGE(
+            "VulkanPresenter: Failed to present the swapchain image as the "
+            "device has been lost");
+        return PaintResult::kGpuLostResponsible;
+      case VK_ERROR_OUT_OF_DATE_KHR:
+      case VK_ERROR_SURFACE_LOST_KHR:
+      case VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT:
+        XELOGI(
+            "VulkanPresenter: Presentation to the swapchain image has been "
+            "dropped as the swapchain or the surface has become outdated");
+        return PaintResult::kNotPresentedConnectionOutdated;
+      default:
+        XELOGE("VulkanPresenter: Failed to present the swapchain image: {}",
+               vk::to_string(vk::Result(previous_present_result)));
+        return PaintResult::kNotPresentedConnectionOutdated;
+    }
+  }
 
   uint32_t swapchain_image_index;
   // Finite timeout: an infinite acquire holds paint_mode_mutex_ against the
@@ -2208,6 +2327,19 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
           "VulkanPresenter: Failed to submit the UI drawing fence signal: {}",
           vk::to_string(vk::Result(ui_signal_submit_result)));
     }
+  }
+
+  // hakuX-Boosted: see PresentThread.
+  if (cvars::vulkan_present_thread) {
+    if (!paint_context_.present_thread) {
+      paint_context_.present_thread =
+          std::make_unique<PresentThread>(vulkan_device_);
+    }
+    paint_context_.present_thread->Present(
+        paint_context_.present_queue_family, paint_context_.swapchain,
+        swapchain_image_index, present_semaphore);
+    return previous_present_suboptimal ? PaintResult::kPresentedSuboptimal
+                                       : PaintResult::kPresented;
   }
 
   VkPresentInfoKHR present_info;
