@@ -295,8 +295,10 @@ class VulkanPresenter final : public Presenter {
     PresentThread(const PresentThread&) = delete;
     PresentThread& operator=(const PresentThread&) = delete;
     // Waits for the present in flight, if any, and returns its result, or
-    // VK_SUCCESS if there was none since the last call.
-    VkResult Wait();
+    // VK_SUCCESS if there was none since the last call. *presented, if
+    // given, says whether there was one (hakuX-Boosted: a VK_SUCCESS for no
+    // present is not a present that was optimal).
+    VkResult Wait(bool* presented = nullptr);
     void Present(uint32_t queue_family, VkSwapchainKHR swapchain,
                  uint32_t image_index, VkSemaphore wait_semaphore);
 
@@ -307,6 +309,7 @@ class VulkanPresenter final : public Presenter {
     std::mutex mutex_;
     std::condition_variable condition_;
     bool pending_ = false;
+    bool presented_since_wait_ = false;
     bool quit_ = false;
     VkResult result_ = VK_SUCCESS;
     uint32_t queue_family_ = UINT32_MAX;

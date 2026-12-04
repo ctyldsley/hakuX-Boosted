@@ -157,11 +157,15 @@ VulkanPresenter::PresentThread::~PresentThread() {
   thread_.join();
 }
 
-VkResult VulkanPresenter::PresentThread::Wait() {
+VkResult VulkanPresenter::PresentThread::Wait(bool* presented) {
   std::unique_lock<std::mutex> lock(mutex_);
   condition_.wait(lock, [this]() { return !pending_; });
   VkResult result = result_;
   result_ = VK_SUCCESS;
+  if (presented) {
+    *presented = presented_since_wait_;
+  }
+  presented_since_wait_ = false;
   return result;
 }
 
@@ -177,6 +181,7 @@ void VulkanPresenter::PresentThread::Present(uint32_t queue_family,
     image_index_ = image_index;
     wait_semaphore_ = wait_semaphore;
     pending_ = true;
+    presented_since_wait_ = true;
   }
   condition_.notify_all();
 }
@@ -1607,9 +1612,15 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
   // present thread, must be done before the swapchain is used again; its
   // result is handled here, one frame late.
   bool previous_present_suboptimal = false;
+  // Whether a present of this connection's swapchain has a known result yet.
+  // The first paint after a (re)connection has none (the retirement wait
+  // took the old swapchain's); reporting it as an optimal present made the
+  // presenter call the next suboptimal result (every present on Android when
+  // the surface is rotated) a change and rebuild the swapchain, every frame.
+  bool previous_present_known = false;
   if (paint_context_.present_thread) {
     const VkResult previous_present_result =
-        paint_context_.present_thread->Wait();
+        paint_context_.present_thread->Wait(&previous_present_known);
     switch (previous_present_result) {
       case VK_SUCCESS:
         break;
@@ -2338,8 +2349,12 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
     paint_context_.present_thread->Present(
         paint_context_.present_queue_family, paint_context_.swapchain,
         swapchain_image_index, present_semaphore);
-    return previous_present_suboptimal ? PaintResult::kPresentedSuboptimal
-                                       : PaintResult::kPresented;
+    // (Not known counts as suboptimal, which the presenter ignores until a
+    // present has been optimal, as upstream does for a swapchain suboptimal
+    // from its first present.)
+    return (previous_present_suboptimal || !previous_present_known)
+               ? PaintResult::kPresentedSuboptimal
+               : PaintResult::kPresented;
   }
 
   VkPresentInfoKHR present_info;
