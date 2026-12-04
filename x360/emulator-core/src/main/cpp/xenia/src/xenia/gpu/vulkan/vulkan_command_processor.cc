@@ -69,6 +69,20 @@ DEFINE_int32(
     "GPU");
 UPDATE_from_int32(vulkan_mid_frame_submission_draws, 2026, 7, 24, 12, 0);
 
+// hakuX-Boosted: from Xendroid+ (phforner0/Xendroid-Plus, 562405fec).
+DEFINE_int32(
+    vulkan_drained_submission_draws, 100,
+    "If greater than 0, for the first 16 submissions after the command "
+    "processor awaited the GPU until it had nothing left to do (memory export "
+    "output or a resolve the guest reads, the command processor idle), end "
+    "and submit the current command buffer every this many draws rather than "
+    "every vulkan_mid_frame_submission_draws, so the GPU doesn't idle while "
+    "the rest of the command stream is built. Titles that never drain the "
+    "GPU get no extra submissions. 0 restores one rule for every submission. "
+    "Xendroid+ measured Need for Speed: Most Wanted 12.5 to 18.9 fps at its "
+    "first race (it drains 3-4 times a frame). Read per draw.",
+    "GPU");
+
 DEFINE_bool(
     vulkan_cache_texture_descriptors, true,
     "Skip re-writing and re-binding the texture/sampler descriptor sets on "
@@ -5731,9 +5745,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
                  uint32_t(std::max(0.0f, dynamic_viewport_.y +
                                              std::abs(dynamic_viewport_.height))));
   }
-  if (cvars::vulkan_mid_frame_submission_draws > 0 &&
-      draws_since_submission_ >=
-          uint32_t(cvars::vulkan_mid_frame_submission_draws) &&
+  // hakuX-Boosted: vulkan_drained_submission_draws - right after the GPU
+  // was drained it waits for this submission, so submit sooner.
+  uint32_t submission_draws =
+      uint32_t(std::max(cvars::vulkan_mid_frame_submission_draws, 0));
+  if (cvars::vulkan_drained_submission_draws > 0 &&
+      GetCurrentSubmission() < drained_submission_ + 16) {
+    const uint32_t drained_draws =
+        uint32_t(cvars::vulkan_drained_submission_draws);
+    submission_draws = submission_draws
+                           ? std::min(submission_draws, drained_draws)
+                           : drained_draws;
+  }
+  if (submission_draws && draws_since_submission_ >= submission_draws &&
       submission_open_ && !scratch_buffer_used_ &&
       CanEndSubmissionImmediately()) {
     EndSubmission(false);
