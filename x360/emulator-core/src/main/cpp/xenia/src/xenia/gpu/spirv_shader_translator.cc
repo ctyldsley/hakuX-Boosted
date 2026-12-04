@@ -81,6 +81,22 @@ DEFINE_int32(
     "Gears of War 3 -4.1 ms and Halo Reach -1.4 ms of GPU time a frame.",
     "GPU");
 
+// hakuX-Boosted: from Xendroid+ (phforner0/Xendroid-Plus, e45ce06ba,
+// d85b93ef3).
+DEFINE_bool(
+    spirv_texture_implicit_lod, true,
+    "Sample 2D textures whose level of detail the pixel shader computes with "
+    "the host's implicit LOD plus the guest's LOD bias, instead of coarse "
+    "derivatives scaled by 2^bias passed as explicit gradients. The same LOD "
+    "where the derivatives are defined (as cube fetches already do), but on "
+    "Adreno an explicit-gradient fetch is 4 derivative instructions and a "
+    "quad gradient sample, all on the texture pipe, instead of one sample. "
+    "Fetches with register gradients, and every fetch with "
+    "texture_gradient_exp_bias, keep the gradients. Read when shaders are "
+    "translated (startup). Xendroid+ measured Forza -1.6 ms and Gears of War "
+    "3 -1.4 ms a frame.",
+    "GPU");
+
 DEFINE_bool(
     spirv_moltenvk_allow_contraction, true,
     "When translating SPIR-V for MoltenVK, omit NoContraction decorations so "
