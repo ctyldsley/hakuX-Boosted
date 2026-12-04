@@ -32,6 +32,9 @@ spv::Id SpirvShaderTranslator::ZeroIfAnyOperandIsZero(spv::Id value,
   int num_components = builder_->getNumComponents(value);
   assert_true(builder_->getNumComponents(operand_0_abs) == num_components);
   assert_true(builder_->getNumComponents(operand_1_abs) == num_components);
+  if (math_relaxations_ & kMathRelaxationMultiplyZero) {
+    return value;  // hakuX-Boosted: spirv_vs_relaxed_math.
+  }
   if (!cvars::spirv_multiply_zero_test_on_bits) {
     return builder_->createTriOp(
         spv::OpSelect, type_float_,
@@ -305,7 +308,10 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
           used_result_components &
           ~instr.vector_operands[0].GetIdenticalComponents(
               instr.vector_operands[1]);
-      if (multiplicands_different) {
+      // hakuX-Boosted: skipped like ZeroIfAnyOperandIsZero with
+      // spirv_vs_relaxed_math.
+      if (multiplicands_different &&
+          !(math_relaxations_ & kMathRelaxationMultiplyZero)) {
         // Shader Model 3: +0 or denormal * anything = +-0.
         spv::Id different_operands[2] = {multiplicands[0], multiplicands[1]};
         spv::Id different_result = result;

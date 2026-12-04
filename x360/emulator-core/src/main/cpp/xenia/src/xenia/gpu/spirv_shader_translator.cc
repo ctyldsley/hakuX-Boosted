@@ -67,6 +67,20 @@ DEFINE_bool(
     "bottleneck.",
     "GPU");
 
+// hakuX-Boosted: from Xendroid+ (phforner0/Xendroid-Plus, f46cea46b,
+// 2ae3fcff78, d85b93ef3), bit 1 only.
+DEFINE_int32(
+    spirv_vs_relaxed_math, 1,
+    "Skip parts of the Xenos math emulation in vertex shaders. Bit mask, read "
+    "when shaders are translated (startup): 1 - no Shader Model 3 "
+    "'0 * anything = 0' in multiplications. For finite operands the result is "
+    "the same except the sign of a zero product, and every shader computes a "
+    "position the same way, so passes still match. It differs where a zero "
+    "meets infinity or NaN (0 * Inf = NaN instead of 0), which a title would "
+    "see as a broken vertex. 0 restores the emulation. Xendroid+ measured "
+    "Gears of War 3 -4.1 ms and Halo Reach -1.4 ms of GPU time a frame.",
+    "GPU");
+
 DEFINE_bool(
     spirv_moltenvk_allow_contraction, true,
     "When translating SPIR-V for MoltenVK, omit NoContraction decorations so "
@@ -340,6 +354,11 @@ void SpirvShaderTranslator::StartTranslation() {
   builder_ = std::make_unique<SpirvBuilder>(
       features_.spirv_version, (kSpirvMagicToolId << 16) | 1, nullptr);
   builder_->SetAllowContraction(features_.allow_float_contraction);
+  // hakuX-Boosted: spirv_vs_relaxed_math (vertex and domain shaders only).
+  math_relaxations_ = is_pixel_shader()
+                          ? 0
+                          : uint32_t(cvars::spirv_vs_relaxed_math) &
+                                uint32_t(kMathRelaxationMultiplyZero);
 
   builder_->addCapability(IsSpirvTessEvalShader() ? spv::CapabilityTessellation
                                                   : spv::CapabilityShader);

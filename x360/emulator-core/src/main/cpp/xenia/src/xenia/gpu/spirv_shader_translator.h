@@ -949,6 +949,14 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // and stencil testing with fragment shader interlock.
   bool is_depth_only_fragment_shader_ = false;
 
+  // hakuX-Boosted: parts of the Xenos math emulation skipped in the shader
+  // being translated (spirv_vs_relaxed_math), set in StartTranslation.
+  enum MathRelaxation : uint32_t {
+    // No Shader Model 3 "0 * anything = 0" in multiplications.
+    kMathRelaxationMultiplyZero = 1,
+  };
+  uint32_t math_relaxations_ = 0;
+
   std::unique_ptr<SpirvBuilder> builder_;
 
   std::vector<spv::Id> id_vector_temp_;
