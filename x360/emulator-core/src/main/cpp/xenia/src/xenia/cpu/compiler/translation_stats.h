@@ -43,6 +43,10 @@ struct TranslationStats {
   // hakuX-Boosted: run time: non-local returns that resumed on the landing
   // function's own host frame (a64_longjmp_resume_live_frame).
   std::atomic<uint64_t> longjmp_landing_frames{0};
+  // hakuX-Boosted: ppc_jump_tables (static). Switches translated as
+  // branches inside their function, and the cases they branch to.
+  std::atomic<uint64_t> jump_tables{0};
+  std::atomic<uint64_t> jump_table_cases{0};
   // hakuX-Boosted: a64_shared_guest_registers (static): context accesses
   // of a shared register that are not the whole register.
   std::atomic<uint64_t> shared_gpr_odd_accesses{0};

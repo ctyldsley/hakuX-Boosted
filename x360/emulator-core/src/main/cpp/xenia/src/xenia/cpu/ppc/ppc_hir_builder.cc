@@ -10,6 +10,7 @@
 #include "xenia/cpu/ppc/ppc_hir_builder.h"
 
 #include <stddef.h>
+#include <algorithm>
 #include <cstring>
 
 #include "third_party/fmt/include/fmt/format.h"
@@ -20,11 +21,13 @@
 #include "xenia/base/memory.h"
 #include "xenia/base/profiling.h"
 #include "xenia/base/string.h"
+#include "xenia/cpu/compiler/translation_stats.h"
 #include "xenia/cpu/cpu_flags.h"
 #include "xenia/cpu/hir/label.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/ppc/ppc_decode_data.h"
 #include "xenia/cpu/ppc/ppc_frontend.h"
+#include "xenia/cpu/ppc/ppc_jump_table.h"
 #include "xenia/cpu/ppc/ppc_opcode_info.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/raw_module.h"
@@ -120,6 +123,9 @@ void PPCHIRBuilder::Reset() {
   instr_offset_list_ = NULL;
   label_list_ = NULL;
   with_debug_info_ = false;
+  skip_from_ = 0;
+  skip_until_ = 0;
+  skipped_ranges_.clear();
   HIRBuilder::Reset();
 }
 
@@ -158,6 +164,9 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
 
   // Always mark entry with label.
   label_list_[0] = NewLabel();
+  skip_from_ = 0;
+  skip_until_ = 0;
+  skipped_ranges_.clear();
 
   uint32_t start_address = function_->address();
   uint32_t end_address = function_->end_address();
@@ -166,6 +175,12 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
     trace_info_.dest_count = 0;
     uint32_t code =
         xe::load_and_swap<uint32_t>(memory->TranslateVirtual(address));
+    // hakuX-Boosted: ppc_jump_tables. A switch's table right after its bctr
+    // (see EmitJumpTable): data, and nothing branches into it.
+    if (address >= skip_from_ && address < skip_until_) {
+      continue;
+    }
+
     auto opcode = LookupOpcode(code);
     auto& opcode_info = GetOpcodeInfo(opcode);
 
@@ -470,6 +485,10 @@ Label* PPCHIRBuilder::LookupLabel(uint32_t address) {
   if (offset >= instr_count_) {
     return nullptr;
   }
+  // hakuX-Boosted: not into a switch's table, which is not translated.
+  if (InSkippedRange(address)) {
+    return nullptr;
+  }
   Label* label = label_list_[offset];
   if (label) {
     return label;
@@ -495,6 +514,94 @@ Label* PPCHIRBuilder::LookupLabel(uint32_t address) {
     }
   }
   return label;
+}
+
+// hakuX-Boosted: ppc_jump_tables. See ppc_jump_table.cc for why.
+bool PPCHIRBuilder::EmitJumpTable(uint32_t bctr_address) {
+  const uint32_t start = uint32_t(start_address_);
+  const uint32_t end = function_->end_address();
+  if (bctr_address < start || bctr_address > end) {
+    return false;  // not this function's own code (an inlined callee's)
+  }
+  JumpTable table;
+  if (!DecodeJumpTable(frontend_->memory(), bctr_address, start,
+                       bctr_address + kJumpTableReach, &table)) {
+    return false;
+  }
+  // The table, when it follows the bctr, is not translated: unless a
+  // branch already made earlier in the function goes into it (then it is
+  // not only data, whatever it looked like).
+  const uint32_t skip_to = JumpTableSkipTo(bctr_address, table);
+  if (skip_to && cvars::ppc_jump_tables_extend_functions) {
+    bool labelled = false;
+    for (uint32_t a = bctr_address + 4; a < skip_to && a <= end; a += 4) {
+      if (label_list_[(a - start) / 4]) {
+        labelled = true;
+        break;
+      }
+    }
+    if (!labelled) {
+      skip_from_ = bctr_address + 4;
+      skip_until_ = skip_to;
+      skipped_ranges_.emplace_back(skip_from_, skip_until_);
+    }
+  }
+  std::vector<uint32_t> targets = table.targets;
+  std::sort(targets.begin(), targets.end());
+  targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+  std::vector<std::pair<uint32_t, Label*>> cases;
+  for (uint32_t target : targets) {
+    if (target > end) {
+      continue;  // outside the function: the indirect jump goes there
+    }
+    if (Label* label = LookupLabel(target)) {
+      cases.emplace_back(target, label);
+    }
+  }
+  if (cases.empty()) {
+    return false;
+  }
+  Label* miss = NewLabel();
+  EmitJumpTableSearch(cases, 0, cases.size(), miss);
+  MarkLabel(miss);
+  compiler::translation_stats.jump_tables.fetch_add(
+      1, std::memory_order_relaxed);
+  compiler::translation_stats.jump_table_cases.fetch_add(
+      cases.size(), std::memory_order_relaxed);
+  return true;
+}
+
+// Compares CTR with the cases' addresses: a binary search down to runs of
+// four, compared one by one. A value that is none of them reaches |miss|.
+// CTR is read again in every block (no value outlives its block).
+void PPCHIRBuilder::EmitJumpTableSearch(
+    const std::vector<std::pair<uint32_t, Label*>>& cases, size_t lo,
+    size_t hi, Label* miss) {
+  if (hi - lo <= 4) {
+    for (size_t k = lo; k < hi; ++k) {
+      Value* ctr = Truncate(LoadCTR(), INT32_TYPE);
+      BranchTrue(CompareEQ(ctr, LoadConstantUint32(cases[k].first)),
+                 cases[k].second);
+    }
+    return;  // falls through to |miss|, marked by the caller
+  }
+  const size_t mid = lo + (hi - lo) / 2;
+  Label* upper = NewLabel();
+  Value* ctr = Truncate(LoadCTR(), INT32_TYPE);
+  BranchTrue(CompareUGE(ctr, LoadConstantUint32(cases[mid].first)), upper);
+  EmitJumpTableSearch(cases, lo, mid, miss);
+  Branch(miss);
+  MarkLabel(upper);
+  EmitJumpTableSearch(cases, mid, hi, miss);
+}
+
+bool PPCHIRBuilder::InSkippedRange(uint32_t address) const {
+  for (const auto& range : skipped_ranges_) {
+    if (address >= range.first && address < range.second) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // Value* PPCHIRBuilder::LoadXER() {

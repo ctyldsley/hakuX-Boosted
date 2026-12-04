@@ -9,11 +9,14 @@
 
 #include "xenia/cpu/ppc/ppc_scanner.h"
 
+#include <algorithm>
+
 #include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
 #include "xenia/base/profiling.h"
 #include "xenia/cpu/ppc/ppc_decode_data.h"
 #include "xenia/cpu/ppc/ppc_frontend.h"
+#include "xenia/cpu/ppc/ppc_jump_table.h"
 #include "xenia/cpu/ppc/ppc_opcode_info.h"
 #include "xenia/cpu/processor.h"
 
@@ -121,11 +124,28 @@ bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
       // bctr -- unconditional branch to CTR.
       // This is generally a jump to a function pointer (non-return).
       // This is almost always a jump table.
-      // TODO(benvanik): decode jump tables.
+      // hakuX-Boosted: ppc_jump_tables_extend_functions. A switch's cases
+      // are this function's: reach as far as the furthest one, and step
+      // over a table that follows the bctr (a byte table can hold a zero
+      // word, which the walk would take for the end of the code).
+      uint32_t skip_to = 0;
+      if (cvars::ppc_jump_tables && cvars::ppc_jump_tables_extend_functions) {
+        JumpTable table;
+        if (DecodeJumpTable(memory, address, start_address,
+                            address + kJumpTableReach, &table)) {
+          for (uint32_t target : table.targets) {
+            furthest_target = std::max(furthest_target, target);
+          }
+          skip_to = JumpTableSkipTo(address, table);
+        }
+      }
       if (furthest_target > address) {
         // Remaining targets within function, not end.
         LOGPPC("ignoring bctr {:08X} (branch to {:08X})", address,
                furthest_target);
+        if (skip_to) {
+          address = skip_to - 4;  // the loop's step lands on skip_to
+        }
       } else {
         // Function end point.
         LOGPPC("function end {:08X}", address);

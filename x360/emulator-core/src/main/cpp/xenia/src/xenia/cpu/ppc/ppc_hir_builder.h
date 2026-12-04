@@ -10,6 +10,9 @@
 #ifndef XENIA_CPU_PPC_PPC_HIR_BUILDER_H_
 #define XENIA_CPU_PPC_PPC_HIR_BUILDER_H_
 
+#include <utility>
+#include <vector>
+
 #include "xenia/base/string_buffer.h"
 #include "xenia/cpu/function.h"
 #include "xenia/cpu/hir/hir_builder.h"
@@ -52,6 +55,12 @@ class PPCHIRBuilder : public hir::HIRBuilder {
   // is not such a stub.
   bool TryInlineExternCall(uint32_t target_address, uint64_t cia);
   Label* LookupLabel(uint32_t address);
+  // hakuX-Boosted: ppc_jump_tables. For the bctr at |bctr_address|, when it
+  // is a switch's dispatch, branches to each case inside this function whose
+  // address CTR holds, and leaves the builder in a block reached by any
+  // other value, where the caller emits the indirect jump. False, having
+  // emitted nothing, when it is not a switch or no case is in this function.
+  bool EmitJumpTable(uint32_t bctr_address);
 
   Value* LoadLR();
   void StoreLR(Value* value);
@@ -94,6 +103,11 @@ class PPCHIRBuilder : public hir::HIRBuilder {
  private:
   void MaybeBreakOnInstruction(uint32_t address);
   void AnnotateLabel(uint32_t address, Label* label);
+  // hakuX-Boosted: see EmitJumpTable. |cases| is sorted by address.
+  void EmitJumpTableSearch(
+      const std::vector<std::pair<uint32_t, Label*>>& cases, size_t lo,
+      size_t hi, Label* miss);
+  bool InSkippedRange(uint32_t address) const;
 
   PPCFrontend* frontend_;
 
@@ -107,6 +121,12 @@ class PPCHIRBuilder : public hir::HIRBuilder {
   uint64_t instr_count_;
   Instr** instr_offset_list_;
   Label** label_list_;
+  // hakuX-Boosted: a switch's table right after its bctr is data, not code:
+  // Emit steps over it (the range still to come) and LookupLabel refuses
+  // addresses in it (the ranges stepped over).
+  uint32_t skip_from_ = 0;
+  uint32_t skip_until_ = 0;
+  std::vector<std::pair<uint32_t, uint32_t>> skipped_ranges_;
 
   // Reset each instruction. Sized for what a single PowerPC instruction can
   // write, so anything emitting a longer run of register stores from one

@@ -14,6 +14,7 @@
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/ppc/ppc_frontend.h"
 #include "xenia/cpu/ppc/ppc_hir_builder.h"
+#include "xenia/cpu/ppc/ppc_jump_table.h"
 
 #include <stddef.h>
 // chrispy: added this, we can have simpler control flow and do dce on the
@@ -405,6 +406,13 @@ int InstrEmit_bcctrx(PPCHIRBuilder& f, const InstrData& i) {
   }
 
   bool expect_true = !not_cond_ok;
+  // hakuX-Boosted: ppc_jump_tables. A switch's bctr branches to its cases
+  // inside the function when CTR holds one of their addresses; any other
+  // value comes out of EmitJumpTable in a block of its own and takes the
+  // indirect jump below, as before.
+  if (cvars::ppc_jump_tables && i.code == 0x4E800420) {
+    f.EmitJumpTable(i.address);
+  }
   return InstrEmit_branch(f, "bcctrx", i.address, f.LoadCTR(), i.XL.LK, cond_ok,
                           expect_true);
 }

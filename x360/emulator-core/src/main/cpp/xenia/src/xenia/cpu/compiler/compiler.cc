@@ -228,7 +228,8 @@ std::string FormatExtraStats() {
       "guard: functions keeping flags at returns {}, call sites keeping "
       "them {}, found too late {}, readers after a call through a pointer "
       "{}, functions reading a flag at entry {}; FPCR writes emitted {}, "
-      "blocks starting in a known FPCR mode {}, FPCR mismatches {}",
+      "blocks starting in a known FPCR mode {}, FPCR mismatches {}; "
+      "switches translated as branches {} with {} cases",
       get(t.pin_coalesced_loads), get(t.pin_coalesced_defs),
       get(t.copies_elided), get(t.compares_reused_flags),
       get(t.branches_on_flags), get(t.longjmp_landing_frames),
@@ -237,7 +238,7 @@ std::string FormatExtraStats() {
       get(t.abi_guard_calls_kept), get(t.abi_guard_late),
       get(t.abi_guard_indirect), get(t.abi_guard_entry_readers),
       get(t.fpcr_sets_emitted), get(t.fpcr_known_entries),
-      t.fpcr_entry_mismatches);
+      t.fpcr_entry_mismatches, get(t.jump_tables), get(t.jump_table_cases));
   return line;
 }
 }  // namespace
