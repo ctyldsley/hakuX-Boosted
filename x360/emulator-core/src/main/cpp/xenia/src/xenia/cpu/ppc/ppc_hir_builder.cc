@@ -78,6 +78,19 @@ DEFINE_bool(
     "mistranslation; false gives it back, for comparison only.",
     "CPU");
 
+// hakuX-Boosted (translator-lean): see NeedsContextBarrier.
+DEFINE_bool(
+    ppc_msr_no_barrier, true,
+    "mfmsr, mtmsr and mtmsrd no longer make every guest register current in "
+    "the context first. They read and write the machine state register's "
+    "field there and call nothing, and no other code reads the registers at "
+    "that point; but the barrier was a sync point for pinned registers and "
+    "for the dead store pass, and every lock-free primitive of the system "
+    "libraries brackets its lwarx/stwcx. loop with them, so those functions "
+    "kept their registers in memory. sc keeps its barrier. Takes effect for "
+    "functions translated after it is set.",
+    "CPU");
+
 namespace xe {
 namespace cpu {
 namespace ppc {
@@ -88,6 +101,20 @@ using namespace xe::cpu::hir;
 using xe::cpu::hir::Label;
 using xe::cpu::hir::TypeName;
 using xe::cpu::hir::Value;
+
+// hakuX-Boosted (translator-lean): ppc_msr_no_barrier. Whether an
+// instruction of type kSync needs the context barrier in front of it: the
+// branches (for which the barrier carries CONTEXT_BARRIER_FOR_BRANCH) and sc
+// do; mfmsr, mtmsr and mtmsrd need none with the setting, being a load and a
+// store of the msr field (ppc_emit_control.cc) and nothing else.
+static bool NeedsContextBarrier(PPCOpcode opcode) {
+  if (cvars::ppc_msr_no_barrier &&
+      (opcode == PPCOpcode::mfmsr || opcode == PPCOpcode::mtmsr ||
+       opcode == PPCOpcode::mtmsrd)) {
+    return false;
+  }
+  return true;
+}
 
 // The number of times each opcode has been translated.
 // Accumulated across the entire run.
@@ -228,7 +255,8 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
     // Synchronize the PPC context as required.
     // This will ensure all registers are saved to the PPC context before this
     // instruction executes.
-    if (opcode_info.type == PPCOpcodeType::kSync) {
+    if (opcode_info.type == PPCOpcodeType::kSync &&
+        NeedsContextBarrier(opcode)) {
       // hakuX-Boosted: say which barriers are only there for a branch (see
       // ContextBarrierFlags). sc is in the branch group and is not one.
       const bool for_branch = opcode == PPCOpcode::bx ||
@@ -357,7 +385,8 @@ bool PPCHIRBuilder::TryInlineLeafCall(uint32_t target_address,
     uint32_t code = xe::load_and_swap<uint32_t>(memory->TranslateVirtual(address));
     auto opcode = LookupOpcode(code);
     const auto& opcode_info = GetOpcodeInfo(opcode);
-    if (opcode_info.type == PPCOpcodeType::kSync) {
+    if (opcode_info.type == PPCOpcodeType::kSync &&
+        NeedsContextBarrier(opcode)) {  // hakuX-Boosted (translator-lean)
       ContextBarrier();
     }
     InstrData i;

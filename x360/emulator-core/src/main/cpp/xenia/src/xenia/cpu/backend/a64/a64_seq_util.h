@@ -28,6 +28,9 @@ DECLARE_bool(a64_tight_sequences);  // hakuX-Boosted
 DECLARE_bool(a64_fuse_compare_branch);
 DECLARE_bool(a64_stack_access_verify);
 DECLARE_bool(a64_address_fixup_bit_tests);  // hakuX-Boosted
+// hakuX-Boosted (translator-lean):
+DECLARE_bool(a64_ordered_access_out_of_line);
+DECLARE_bool(a64_fold_address_extend);
 
 #if XE_COMPILER_MSVC
 #include <intrin.h>
@@ -506,6 +509,53 @@ inline XReg ComputeMemoryAddressOffset(A64Emitter& e, const I64Op& guest,
   return e.x0;
 }
 
+// hakuX-Boosted (translator-lean): a guest address as a load or store takes
+// it. With |extend| set, |reg| is the register holding the guest's 64-bit
+// value, of which the access uses the low 32 bits through the addressing
+// mode ([membase, wN, uxtw]); otherwise |reg| holds the zero-extended (and,
+// where the page size asks, fixed-up) address, as ComputeMemoryAddress and
+// ComputeMemoryAddressOffset return it, and the access is [membase, xN].
+// Converts from the latter implicitly, so every helper below takes both.
+struct GuestAddress {
+  XReg reg;
+  bool extend;
+  GuestAddress(const XReg& r) : reg(r), extend(false) {}  // NOLINT
+  GuestAddress(const XReg& r, bool ext) : reg(r), extend(ext) {}
+  int getIdx() const { return reg.getIdx(); }
+};
+
+// hakuX-Boosted (translator-lean): a64_fold_address_extend. As
+// ComputeMemoryAddress, but where the address needs no fix-up (4 KiB pages,
+// or a stack access a64_stack_access_no_fixup exempts) the zero-extending
+// copy into w0 is left to the access's addressing mode: one instruction
+// less at every load and store through a register.
+inline GuestAddress ComputeGuestAddress(A64Emitter& e, const I64Op& guest) {
+  if (cvars::a64_fold_address_extend && !guest.is_constant) {
+    const XReg src(guest.reg().getIdx());
+    if (xe::memory::allocation_granularity() <= 0x1000) {
+      return GuestAddress(src, true);
+    }
+    if (cvars::a64_stack_access_no_fixup && !cvars::a64_stack_access_verify &&
+        IsGuestStackPointerValue(guest.value)) {
+      compiler::translation_stats.address_fixups_skipped.fetch_add(
+          1, std::memory_order_relaxed);
+      return GuestAddress(src, true);
+    }
+  }
+  return GuestAddress(ComputeMemoryAddress(e, guest));
+}
+
+// Calls fn with the operand for the plain access at [membase + address].
+template <typename Fn>
+inline void WithGuestPtr(A64Emitter& e, const GuestAddress& a, Fn&& fn) {
+  if (a.extend) {
+    fn(Xbyak_aarch64::ptr(e.GetMembaseReg(), WReg(a.reg.getIdx()),
+                          Xbyak_aarch64::UXTW));
+  } else {
+    fn(Xbyak_aarch64::ptr(e.GetMembaseReg(), a.reg));
+  }
+}
+
 // hakuX-Boosted: a64_guest_memory_order = 2 (see its definition in
 // a64_emitter.cc and boosted/notes/tso-order.md). Whether one guest access
 // is emitted ordered (LDAPR / STLR, or a barrier for 128-bit and dcbz) or
@@ -553,11 +603,12 @@ inline void GuestOrderBarrier(A64Emitter& e,
       1, std::memory_order_relaxed);
 }
 
-// Guest loads and stores at [membase + addr] (addr from ComputeMemoryAddress
-// or ComputeMemoryAddressOffset): plain ldr/str when ordered is false,
-// exactly as before; otherwise x16 = membase + addr (the acquire and release
-// forms take a base register only) and LDAPR/STLR. Floating-point values go
-// through w17/x17, which no caller holds anything in at that point.
+// Guest loads and stores at [membase + addr] (addr a GuestAddress, from
+// ComputeGuestAddress, ComputeMemoryAddress or ComputeMemoryAddressOffset):
+// plain ldr/str when ordered is false, exactly as before; otherwise x16 =
+// membase + addr (the acquire and release forms take a base register only)
+// and LDAPR/STLR. Floating-point values go through w17/x17, which no caller
+// holds anything in at that point.
 //
 // LDAPR and STLR fault on an address that is not naturally aligned (FEAT_LSE2
 // relaxes that only within a 16-byte granule), and guest code makes such
@@ -568,21 +619,59 @@ inline void GuestOrderBarrier(A64Emitter& e,
 // after every earlier access as STLR would; dmb ishld after a load). The
 // flags are free here: no fused compare spans a load or store (see
 // FindFusableBranch) and loads and stores drop the flags cache.
-inline void GuestOrderedBase(A64Emitter& e, const XReg& addr) {
-  e.add(e.x16, e.GetMembaseReg(), addr);
+//
+// hakuX-Boosted (translator-lean): a64_ordered_access_out_of_line. The
+// unaligned path goes to the function's tail code, reached from x16 (which
+// holds membase + addr on both paths), and comes back: the usual path is
+// add, tst, b.ne, ldapr (or stlr), four instructions and no branch taken,
+// where it was six with two taken.
+inline void GuestOrderedBase(A64Emitter& e, const GuestAddress& addr) {
+  if (addr.extend) {
+    e.add(e.x16, e.GetMembaseReg(), WReg(addr.reg.getIdx()),
+          Xbyak_aarch64::UXTW);
+  } else {
+    e.add(e.x16, e.GetMembaseReg(), addr.reg);
+  }
 }
-template <typename OrderedOp, typename PlainOp>
-inline void GuestOrderedAccess(A64Emitter& e, const XReg& addr, uint32_t size,
-                               bool is_store, OrderedOp ordered_op,
-                               PlainOp plain_op) {
+// ordered_op: the acquire or release access through [x16]. plain_op: the
+// plain access at [membase + addr], inline. tail_op(t): the plain access
+// through [x16], copied into the tail code (so it takes the registers by
+// value).
+template <typename OrderedOp, typename PlainOp, typename TailOp>
+inline void GuestOrderedAccess(A64Emitter& e, const GuestAddress& addr,
+                               uint32_t size, bool is_store,
+                               OrderedOp ordered_op, PlainOp plain_op,
+                               TailOp tail_op) {
   if (size <= 1) {
     GuestOrderedBase(e, addr);
     ordered_op();
     return;
   }
+  if (cvars::a64_ordered_access_out_of_line) {
+    auto& back = e.NewCachedLabel();
+    auto& unaligned = e.AddToTail(
+        [&back, is_store, tail_op](A64Emitter& t, Xbyak_aarch64::Label&) {
+          if (is_store) {
+            t.dmb(Xbyak_aarch64::ISH);
+          }
+          tail_op(t);
+          if (!is_store) {
+            t.dmb(Xbyak_aarch64::ISHLD);
+          }
+          t.CodeGenerator::b(back);
+        });
+    GuestOrderedBase(e, addr);
+    // The low bits of the guest's register are the address's own, extended
+    // or not.
+    e.tst(addr.reg, uint64_t(size - 1));
+    e.b(Xbyak_aarch64::NE, unaligned);
+    ordered_op();
+    e.L(back);
+    return;
+  }
   auto& unaligned = e.NewCachedLabel();
   auto& done = e.NewCachedLabel();
-  e.tst(addr, uint64_t(size - 1));
+  e.tst(addr.reg, uint64_t(size - 1));
   e.b(Xbyak_aarch64::NE, unaligned);
   GuestOrderedBase(e, addr);
   ordered_op();
@@ -597,91 +686,85 @@ inline void GuestOrderedAccess(A64Emitter& e, const XReg& addr, uint32_t size,
   }
   e.L(done);
 }
-#define XE_GUEST_ORDERED_ACCESS(SIZE, IS_STORE, PLAIN, ORDERED)          \
-  do {                                                                   \
-    auto plain_op = [&] { PLAIN; };                                      \
-    if (!ordered) {                                                      \
-      plain_op();                                                        \
-      return;                                                            \
-    }                                                                    \
-    GuestOrderedAccess(e, addr, SIZE, IS_STORE, [&] { ORDERED; },        \
-                       plain_op);                                        \
+// INSN is the plain instruction's name, REG the value register, ORDERED the
+// acquire or release form through [x16].
+#define XE_GUEST_ORDERED_ACCESS(SIZE, IS_STORE, INSN, REG, ORDERED)         \
+  do {                                                                      \
+    const auto reg_copy = REG;                                              \
+    auto plain_op = [&] {                                                   \
+      WithGuestPtr(e, addr, [&](const auto& p) { e.INSN(reg_copy, p); });   \
+    };                                                                      \
+    if (!ordered) {                                                         \
+      plain_op();                                                           \
+      return;                                                               \
+    }                                                                       \
+    GuestOrderedAccess(                                                     \
+        e, addr, SIZE, IS_STORE, [&] { ORDERED; }, plain_op,                \
+        [reg_copy](A64Emitter& t) {                                         \
+          t.INSN(reg_copy, Xbyak_aarch64::ptr(t.x16));                      \
+        });                                                                 \
   } while (0)
 inline void GuestLdrb(A64Emitter& e, bool ordered, const WReg& dest,
-                      const XReg& addr) {
-  XE_GUEST_ORDERED_ACCESS(
-      1, false, e.ldrb(dest, Xbyak_aarch64::ptr(e.GetMembaseReg(), addr)),
-      e.ldaprb(dest, Xbyak_aarch64::ptr(e.x16)));
+                      const GuestAddress& addr) {
+  XE_GUEST_ORDERED_ACCESS(1, false, ldrb, dest,
+                          e.ldaprb(dest, Xbyak_aarch64::ptr(e.x16)));
 }
 inline void GuestLdrh(A64Emitter& e, bool ordered, const WReg& dest,
-                      const XReg& addr) {
-  XE_GUEST_ORDERED_ACCESS(
-      2, false, e.ldrh(dest, Xbyak_aarch64::ptr(e.GetMembaseReg(), addr)),
-      e.ldaprh(dest, Xbyak_aarch64::ptr(e.x16)));
+                      const GuestAddress& addr) {
+  XE_GUEST_ORDERED_ACCESS(2, false, ldrh, dest,
+                          e.ldaprh(dest, Xbyak_aarch64::ptr(e.x16)));
 }
 inline void GuestLdr(A64Emitter& e, bool ordered, const WReg& dest,
-                     const XReg& addr) {
-  XE_GUEST_ORDERED_ACCESS(
-      4, false, e.ldr(dest, Xbyak_aarch64::ptr(e.GetMembaseReg(), addr)),
-      e.ldapr(dest, Xbyak_aarch64::ptr(e.x16)));
+                     const GuestAddress& addr) {
+  XE_GUEST_ORDERED_ACCESS(4, false, ldr, dest,
+                          e.ldapr(dest, Xbyak_aarch64::ptr(e.x16)));
 }
 inline void GuestLdr(A64Emitter& e, bool ordered, const XReg& dest,
-                     const XReg& addr) {
-  XE_GUEST_ORDERED_ACCESS(
-      8, false, e.ldr(dest, Xbyak_aarch64::ptr(e.GetMembaseReg(), addr)),
-      e.ldapr(dest, Xbyak_aarch64::ptr(e.x16)));
+                     const GuestAddress& addr) {
+  XE_GUEST_ORDERED_ACCESS(8, false, ldr, dest,
+                          e.ldapr(dest, Xbyak_aarch64::ptr(e.x16)));
 }
 inline void GuestLdr(A64Emitter& e, bool ordered, const SReg& dest,
-                     const XReg& addr) {
-  XE_GUEST_ORDERED_ACCESS(
-      4, false, e.ldr(dest, Xbyak_aarch64::ptr(e.GetMembaseReg(), addr)),
-      e.ldapr(e.w17, Xbyak_aarch64::ptr(e.x16));
-      e.fmov(dest, e.w17));
+                     const GuestAddress& addr) {
+  XE_GUEST_ORDERED_ACCESS(4, false, ldr, dest,
+                          e.ldapr(e.w17, Xbyak_aarch64::ptr(e.x16));
+                          e.fmov(dest, e.w17));
 }
 inline void GuestLdr(A64Emitter& e, bool ordered, const DReg& dest,
-                     const XReg& addr) {
-  XE_GUEST_ORDERED_ACCESS(
-      8, false, e.ldr(dest, Xbyak_aarch64::ptr(e.GetMembaseReg(), addr)),
-      e.ldapr(e.x17, Xbyak_aarch64::ptr(e.x16));
-      e.fmov(dest, e.x17));
+                     const GuestAddress& addr) {
+  XE_GUEST_ORDERED_ACCESS(8, false, ldr, dest,
+                          e.ldapr(e.x17, Xbyak_aarch64::ptr(e.x16));
+                          e.fmov(dest, e.x17));
 }
 inline void GuestStrb(A64Emitter& e, bool ordered, const WReg& src,
-                      const XReg& addr) {
-  XE_GUEST_ORDERED_ACCESS(
-      1, true, e.strb(src, Xbyak_aarch64::ptr(e.GetMembaseReg(), addr)),
-      e.stlrb(src, Xbyak_aarch64::ptr(e.x16)));
+                      const GuestAddress& addr) {
+  XE_GUEST_ORDERED_ACCESS(1, true, strb, src,
+                          e.stlrb(src, Xbyak_aarch64::ptr(e.x16)));
 }
 inline void GuestStrh(A64Emitter& e, bool ordered, const WReg& src,
-                      const XReg& addr) {
-  XE_GUEST_ORDERED_ACCESS(
-      2, true, e.strh(src, Xbyak_aarch64::ptr(e.GetMembaseReg(), addr)),
-      e.stlrh(src, Xbyak_aarch64::ptr(e.x16)));
+                      const GuestAddress& addr) {
+  XE_GUEST_ORDERED_ACCESS(2, true, strh, src,
+                          e.stlrh(src, Xbyak_aarch64::ptr(e.x16)));
 }
 inline void GuestStr(A64Emitter& e, bool ordered, const WReg& src,
-                     const XReg& addr) {
-  XE_GUEST_ORDERED_ACCESS(
-      4, true, e.str(src, Xbyak_aarch64::ptr(e.GetMembaseReg(), addr)),
-      e.stlr(src, Xbyak_aarch64::ptr(e.x16)));
+                     const GuestAddress& addr) {
+  XE_GUEST_ORDERED_ACCESS(4, true, str, src,
+                          e.stlr(src, Xbyak_aarch64::ptr(e.x16)));
 }
 inline void GuestStr(A64Emitter& e, bool ordered, const XReg& src,
-                     const XReg& addr) {
-  XE_GUEST_ORDERED_ACCESS(
-      8, true, e.str(src, Xbyak_aarch64::ptr(e.GetMembaseReg(), addr)),
-      e.stlr(src, Xbyak_aarch64::ptr(e.x16)));
+                     const GuestAddress& addr) {
+  XE_GUEST_ORDERED_ACCESS(8, true, str, src,
+                          e.stlr(src, Xbyak_aarch64::ptr(e.x16)));
 }
 inline void GuestStr(A64Emitter& e, bool ordered, const SReg& src,
-                     const XReg& addr) {
-  XE_GUEST_ORDERED_ACCESS(
-      4, true, e.str(src, Xbyak_aarch64::ptr(e.GetMembaseReg(), addr)),
-      e.fmov(e.w17, src);
-      e.stlr(e.w17, Xbyak_aarch64::ptr(e.x16)));
+                     const GuestAddress& addr) {
+  XE_GUEST_ORDERED_ACCESS(4, true, str, src, e.fmov(e.w17, src);
+                          e.stlr(e.w17, Xbyak_aarch64::ptr(e.x16)));
 }
 inline void GuestStr(A64Emitter& e, bool ordered, const DReg& src,
-                     const XReg& addr) {
-  XE_GUEST_ORDERED_ACCESS(
-      8, true, e.str(src, Xbyak_aarch64::ptr(e.GetMembaseReg(), addr)),
-      e.fmov(e.x17, src);
-      e.stlr(e.x17, Xbyak_aarch64::ptr(e.x16)));
+                     const GuestAddress& addr) {
+  XE_GUEST_ORDERED_ACCESS(8, true, str, src, e.fmov(e.x17, src);
+                          e.stlr(e.x17, Xbyak_aarch64::ptr(e.x16)));
 }
 #undef XE_GUEST_ORDERED_ACCESS
 

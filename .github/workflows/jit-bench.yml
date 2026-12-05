@@ -28,6 +28,13 @@ on:
         description: Commit or branch to compare against (empty = the merge base with claude/merge-1123)
         required: false
         default: ''
+      # hakuX-Boosted (translator-lean): the core's settings for both sides,
+      # space-separated name=value (a64_guest_memory_order=2, as the device
+      # runs, for instance).
+      settings:
+        description: Settings for both sides, space-separated name=value
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -171,6 +178,8 @@ jobs:
           test ! -e "$RUNNER_TEMP/bin/base/FAILED" || { cat "$RUNNER_TEMP/bin/base/FAILED"; exit 1; }
 
       - name: Run
+        env:
+          BENCH_SETTINGS: ${{ inputs.settings }}
         run: |
           mkdir -p results
           status=0
@@ -182,8 +191,9 @@ jobs:
             for side in base head; do
               pages=""
               [ "$round" = 1 ] && pages=1
+              # shellcheck disable=SC2086
               ROUNDS=1 PAGE_16K=$pages boosted/bench/jit/run-jit.sh "$RUNNER_TEMP/bin/$side/core" \
-                "$RUNNER_TEMP/images" "results/$side.jsonl" || { [ "$side" = head ] && status=1; }
+                "$RUNNER_TEMP/images" "results/$side.jsonl" $BENCH_SETTINGS || { [ "$side" = head ] && status=1; }
             done
           done
           echo "RUN_STATUS=$status" >> "$GITHUB_ENV"
