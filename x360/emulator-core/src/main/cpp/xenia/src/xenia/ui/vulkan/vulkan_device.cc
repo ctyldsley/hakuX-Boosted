@@ -47,6 +47,38 @@ struct VulkanFeatures {
   }
 };
 
+// hakuX-Boosted: Adreno chip id families, by the top byte of the 32-bit chip
+// id that Turnip reports as deviceID. Taken from Mesa's
+// src/freedreno/common/freedreno_devices.py (2648b2059f). Older chips number
+// the top byte by generation; Qualcomm moved a7xx to 0x43 and a8xx to 0x44.
+// A new family is one line here; until it has one, its generation reads 0.
+namespace {
+struct AdrenoChipFamily {
+  uint8_t chip_id_top_byte;
+  uint32_t generation;
+};
+constexpr AdrenoChipFamily kAdrenoChipFamilies[] = {
+    {0x06, 6},  // a6xx: A610 to A690 (0x06xxxxxx)
+    {0x07, 7},  // a7xx, older numbering: A702, A710, A725, A730
+    {0x43, 7},  // a7xx: A720, A722, A735, A740, A750, X1-45, X1-85
+    {0x44, 8},  // a8xx: A810, A825, A829, A830, A840, X2-85, X2-90
+};
+}  // namespace
+
+uint32_t VulkanDevice::AdrenoGenerationFromDeviceId(uint32_t vendor_id,
+                                                    uint32_t device_id) {
+  if (vendor_id != kVendorIdQualcomm) {
+    return 0;
+  }
+  const uint8_t top_byte = uint8_t(device_id >> 24);
+  for (const AdrenoChipFamily& family : kAdrenoChipFamilies) {
+    if (family.chip_id_top_byte == top_byte) {
+      return family.generation;
+    }
+  }
+  return 0;
+}
+
 std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     const VulkanInstance* const vulkan_instance,
     const VkPhysicalDevice physical_device, const bool with_gpu_emulation,
@@ -715,6 +747,21 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       VK_VERSION_MAJOR(properties.apiVersion),
       VK_VERSION_MINOR(properties.apiVersion), properties.vendorID,
       properties.deviceID, properties.driverVersion);
+  // hakuX-Boosted: the Adreno generation, read here once for everything that
+  // depends on it.
+  device->properties_.adrenoGeneration =
+      AdrenoGenerationFromDeviceId(properties.vendorID, properties.deviceID);
+  if (properties.vendorID == kVendorIdQualcomm) {
+    if (device->properties_.adrenoGeneration) {
+      XELOGI("Adreno generation {} (chip id 0x{:08X})",
+             device->properties_.adrenoGeneration, properties.deviceID);
+    } else {
+      XELOGW(
+          "Adreno chip id 0x{:08X} is not in kAdrenoChipFamilies; its "
+          "generation is treated as unknown",
+          properties.deviceID);
+    }
+  }
 
   XELOGI("Enabled Vulkan device extensions:");
   for (uint32_t enabled_extension_index = 0;

@@ -54,6 +54,11 @@ class VulkanDevice {
     uint32_t vendorID = 0;
     uint32_t deviceID = 0;
     char deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE] = {};
+    // hakuX-Boosted: the Adreno generation (6 for a6xx, 7, 8), from deviceID
+    // (AdrenoGenerationFromDeviceId), set once when the device is created. 0
+    // for any GPU that is not an Adreno, and for an Adreno chip id whose
+    // family is not in the table yet.
+    uint32_t adrenoGeneration = 0;
 
     uint32_t maxImageDimension2D = 4096;
     uint32_t maxImageDimension3D = 256;
@@ -236,6 +241,16 @@ class VulkanDevice {
   // Some supported functionality is enabled conditionally based on the
   // `with_swapchain` and `with_gpu_emulation` options.
   const Properties& properties() const { return properties_; }
+
+  // hakuX-Boosted: the one place the Adreno generation is read from Vulkan.
+  // Turnip reports the KGSL chip id as deviceID (Mesa tu_device.cc,
+  // `props->deviceID = pdevice->dev_id.chip_id`), and the top byte of the chip
+  // id names the family (Mesa freedreno_devices.py). A new family is one
+  // entry in kAdrenoChipFamilies (vulkan_device.cc). Returns 0 for another
+  // vendor or a family not in the table.
+  static constexpr uint32_t kVendorIdQualcomm = 0x5143;
+  static uint32_t AdrenoGenerationFromDeviceId(uint32_t vendor_id,
+                                               uint32_t device_id);
 
   // Enabled extensions not fully covered by the device properties and optional
   // feature flags in the `Properties` structure (primarily those adding API

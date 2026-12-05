@@ -270,7 +270,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // including adding pipeline barriers that are not a part of the render pass
   // scope. Submission must be open.
   void EndRenderPass();
-  // hakuX-Boosted: vulkan_msaa_passes_force_sysmem. Right after a pass begins:
+  // hakuX-Boosted: turnip_msaa_passes. Right after a pass begins:
   // records the sysmem pin barrier if the framebuffer asks for it.
   void PinRenderPassToSysmemIfNeeded(
       const VulkanRenderTargetCache::Framebuffer* framebuffer);
@@ -738,7 +738,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
     uint64_t draws = 0;
     uint64_t render_pass_begins = 0;
     // hakuX-Boosted: passes given the sysmem pin barrier
-    // (vulkan_msaa_passes_force_sysmem).
+    // (turnip_msaa_passes).
     uint64_t render_pass_begins_sysmem_pinned = 0;
     uint64_t primary_buffer_splits = 0;
     uint64_t rb_uma_direct = 0;

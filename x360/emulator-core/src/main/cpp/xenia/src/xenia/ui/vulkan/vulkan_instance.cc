@@ -143,7 +143,7 @@ DEFINE_string(
 UPDATE_from_string(turnip_debug, 2026, 7, 24, 12, "");
 
 // hakuX-Boosted: Turnip's per-render-pass choice of tiled (GMEM) or sysmem,
-// for when turnip_debug leaves tiling on (see vulkan_msaa_passes_force_sysmem
+// for when turnip_debug leaves tiling on (see turnip_msaa_passes
 // and boosted/notes/gpu-tiled.md). Read by the driver at device creation from
 // the environment, like TU_DEBUG. Empty leaves the variable unset (the
 // driver's default, 'bandwidth').

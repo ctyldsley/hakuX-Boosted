@@ -2304,7 +2304,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     } else if (now - s.last_report_ns >= 1000000000ull) {
       const double f = static_cast<double>(s.frames);
       // hakuX-Boosted: rp_sysmem_pinned appended at the end, after the fields
-      // tools/gpu-window.py reads (vulkan_msaa_passes_force_sysmem).
+      // tools/gpu-window.py reads (turnip_msaa_passes).
       XELOGI(
           "VkFrameSync: {} frames | per frame: awaits={:.1f} await={:.1f}ms "
           "submissions={:.1f} resolves={:.1f} memexport_awaits={:.1f} "
@@ -3334,7 +3334,7 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
                                                   VK_SUBPASS_CONTENTS_INLINE);
   }
   in_render_pass_ = true;
-  // hakuX-Boosted: vulkan_msaa_passes_force_sysmem.
+  // hakuX-Boosted: turnip_msaa_passes.
   PinRenderPassToSysmemIfNeeded(framebuffer);
 
   // Resume any pending ZPD segment now that the pass is open.
@@ -3346,7 +3346,7 @@ void VulkanCommandProcessor::PinRenderPassToSysmemIfNeeded(
   if (!framebuffer || !framebuffer->keep_in_sysmem) {
     return;
   }
-  // hakuX-Boosted: vulkan_msaa_passes_force_sysmem. One execution-only memory
+  // hakuX-Boosted: turnip_msaa_passes. One execution-only memory
   // barrier, not none: Mesa's vk_common_CmdPipelineBarrier carries the stage
   // masks over only inside the barriers it converts, so a call with no
   // barriers reaches Turnip's tu_barrier with no stages and changes nothing.
@@ -3364,7 +3364,7 @@ void VulkanCommandProcessor::PinRenderPassToSysmemIfNeeded(
   if (!pin_logged) {
     pin_logged = true;
     XELOGI(
-        "vulkan_msaa_passes_force_sysmem: first multisampled render pass "
+        "turnip_msaa_passes: first multisampled render pass "
         "kept in sysmem ({}x{} host pixels)",
         framebuffer->host_extent.width, framebuffer->host_extent.height);
   }
@@ -3475,7 +3475,7 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
                                                   VK_SUBPASS_CONTENTS_INLINE);
   }
   in_render_pass_ = true;
-  // hakuX-Boosted: vulkan_msaa_passes_force_sysmem.
+  // hakuX-Boosted: turnip_msaa_passes.
   PinRenderPassToSysmemIfNeeded(framebuffer);
 
   OpenQuerySegment(false);

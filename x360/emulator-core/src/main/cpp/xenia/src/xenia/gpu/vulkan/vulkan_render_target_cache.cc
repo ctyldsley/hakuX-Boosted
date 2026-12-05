@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include "third_party/glslang/SPIRV/GLSL.std.450.h"
@@ -40,27 +41,59 @@
 DECLARE_bool(accurate_resolve_number_formats);
 DECLARE_bool(rt_cache_ownership_claim_memo);
 DECLARE_bool(vulkan_dynamic_rendering);
-#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
-DECLARE_string(turnip_debug);
-#endif
 
-// hakuX-Boosted: tiled (GMEM) rendering for every pass but the multisampled
-// ones. Tiled multisampled passes hang the Adreno 830 (x360/docs/
-// a830-gmem-msaa-plan.md); single-sample tiled passes run. Turnip decides
-// sysmem or GMEM per render pass instance, and a non-framebuffer-space
-// pipeline barrier inside the pass makes it sysmem. With this on, every pass
-// into a multisampled target records one such barrier (no GPU cost, see
-// kSysmemPinSrcStageMask), so turnip_debug = '' can leave the rest to
-// Turnip's autotuner. Turnip only; off by default until measured on the
-// tablet. boosted/notes/gpu-tiled.md has the reasoning and the test plan.
-DEFINE_bool(
-    vulkan_msaa_passes_force_sysmem, false,
-    "Turnip only: render every multisampled render pass in sysmem (untiled) "
-    "and let Turnip choose tiled (GMEM) or sysmem for the others. Use with "
-    "turnip_debug = '' (with 'sysmem' in turnip_debug every pass is sysmem "
-    "anyway and this does nothing). Tiled multisampled passes hang the "
-    "Adreno 830; single-sample tiled passes do not.",
+// hakuX-Boosted: tiled (GMEM) rendering on every Adreno, with the
+// multisampled passes kept in sysmem on the generations where tiling them is
+// not known to be safe. Turnip decides sysmem or GMEM per render pass
+// instance, and a non-framebuffer-space pipeline barrier inside the pass makes
+// it sysmem; a pass that must stay in sysmem records one such barrier (no GPU
+// commands, see kSysmemPinSrcStageMask). Nothing happens unless the driver is
+// Turnip and TU_DEBUG has no 'sysmem' (turnip_debug = ''), so the shipped
+// default (turnip_debug = 'sysmem') and every other driver are unchanged.
+// boosted/notes/gpu-tiled.md has the evidence, the test plan and the default
+// change.
+DEFINE_string(
+    turnip_msaa_passes, "auto",
+    "Turnip with tiled rendering on (turnip_debug without 'sysmem') only: "
+    "where multisampled render passes run. 'auto': in sysmem on the Adreno "
+    "generations where tiled multisampled passes are known or suspected to "
+    "hang (8xx, and any generation the app does not know), tiled or sysmem "
+    "as Turnip chooses on the others (6xx, 7xx). 'sysmem': in sysmem on "
+    "every Adreno. 'autotune': as Turnip chooses on every Adreno (hangs the "
+    "Adreno 830). Single-sample passes are always Turnip's choice.",
     "Vulkan");
+
+namespace {
+// hakuX-Boosted: turnip_msaa_passes = 'auto', per Adreno generation (from
+// VulkanDevice::Properties::adrenoGeneration). A generation not listed here,
+// and an Adreno whose chip id VulkanDevice does not know (generation 0), keeps
+// multisampled passes in sysmem until a device run shows tiling them is safe.
+struct TurnipMsaaGenerationPolicy {
+  uint32_t adreno_generation;
+  bool msaa_passes_in_sysmem;
+};
+constexpr TurnipMsaaGenerationPolicy kTurnipMsaaGenerationPolicies[] = {
+    // Mesa CI runs the Vulkan CTS with TU_DEBUG=gmem,forcebin on the A618 and
+    // A660, no multisample test is skipped for a hang.
+    {6, false},
+    // The same on the A702 and A750 (and renderpass2 in GMEM on the A750).
+    {7, false},
+    // Tiled multisampled passes hang the A830 (x360/docs/
+    // a830-gmem-msaa-plan.md); Mesa CI has no a8xx device, and a8xx GMEM and
+    // CCU hang fixes were still landing in November 2026.
+    {8, true},
+};
+
+bool TurnipMsaaPassesInSysmemOnGeneration(uint32_t adreno_generation) {
+  for (const TurnipMsaaGenerationPolicy& policy :
+       kTurnipMsaaGenerationPolicies) {
+    if (policy.adreno_generation == adreno_generation) {
+      return policy.msaa_passes_in_sysmem;
+    }
+  }
+  return true;
+}
+}  // namespace
 
 DEFINE_bool(
     vulkan_in_pass_resolve_debug_read_usage, false,
@@ -517,36 +550,50 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
 
   use_dynamic_rendering_ =
       cvars::vulkan_dynamic_rendering && device_properties.dynamicRendering;
-  // hakuX-Boosted: vulkan_msaa_passes_force_sysmem. Only Turnip is known to
-  // act on the barrier (read in its source, tu_barrier), and inside dynamic
-  // rendering a barrier with stages outside framebuffer space is outside the
-  // Vulkan spec (VUID-vkCmdPipelineBarrier-srcStageMask-09556), so no other
-  // driver gets it. With 'sysmem' in turnip_debug every pass is sysmem
-  // already, and leaving the barrier out keeps that config exactly as before.
+  // hakuX-Boosted: turnip_msaa_passes. Only Turnip is known to act on the
+  // barrier (read in its source, tu_barrier), and inside dynamic rendering a
+  // barrier with stages outside framebuffer space is outside the Vulkan spec
+  // (VUID-vkCmdPipelineBarrier-srcStageMask-09556), so no other driver gets
+  // it: Qualcomm's own driver and every other GPU record nothing new. TU_DEBUG
+  // is read from the environment (on Android the app sets it from
+  // turnip_debug before the driver loads); with 'sysmem' in it every pass is
+  // sysmem already, and leaving the barrier out keeps that config exactly as
+  // before.
+  turnip_tiling_ = false;
   msaa_passes_force_sysmem_ = false;
-  if (cvars::vulkan_msaa_passes_force_sysmem) {
-    const bool turnip =
-        device_properties.driverID == VK_DRIVER_ID_MESA_TURNIP;
-    bool all_sysmem = false;
-#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
-    all_sysmem =
-        std::string(cvars::turnip_debug).find("sysmem") != std::string::npos;
-#endif
-    if (!turnip) {
-      XELOGI(
-          "vulkan_msaa_passes_force_sysmem: not applied, the driver is not "
-          "Turnip (driverID {})",
-          uint32_t(device_properties.driverID));
-    } else if (all_sysmem) {
-      XELOGI(
-          "vulkan_msaa_passes_force_sysmem: not applied, turnip_debug has "
-          "'sysmem' so every pass is sysmem already");
-    } else {
+  if (device_properties.driverID == VK_DRIVER_ID_MESA_TURNIP) {
+    const char* const tu_debug = std::getenv("TU_DEBUG");
+    turnip_tiling_ =
+        !tu_debug || std::string(tu_debug).find("sysmem") == std::string::npos;
+    const uint32_t adreno_generation = device_properties.adrenoGeneration;
+    const std::string mode = cvars::turnip_msaa_passes;
+    if (mode == "sysmem") {
       msaa_passes_force_sysmem_ = true;
+    } else if (mode == "autotune") {
+      msaa_passes_force_sysmem_ = false;
+    } else {
+      if (mode != "auto") {
+        XELOGW("turnip_msaa_passes = '{}' is not 'auto', 'sysmem' or "
+               "'autotune'; using 'auto'",
+               mode);
+      }
+      msaa_passes_force_sysmem_ =
+          TurnipMsaaPassesInSysmemOnGeneration(adreno_generation);
+    }
+    if (!turnip_tiling_) {
+      msaa_passes_force_sysmem_ = false;
       XELOGI(
-          "vulkan_msaa_passes_force_sysmem: on. Multisampled render passes "
-          "carry a pipeline barrier that keeps them in sysmem; Turnip chooses "
-          "tiled or sysmem for the rest ({} rendering)",
+          "Turnip renders every pass in sysmem (TU_DEBUG has 'sysmem'); "
+          "turnip_msaa_passes has nothing to do");
+    } else {
+      XELOGI(
+          "Turnip tiled rendering on (Adreno generation {}, "
+          "turnip_msaa_passes = '{}'): multisampled render passes {}, the "
+          "others tiled or sysmem as Turnip chooses ({} rendering)",
+          adreno_generation, mode,
+          msaa_passes_force_sysmem_
+              ? "kept in sysmem by a pipeline barrier"
+              : "tiled or sysmem as Turnip chooses",
           use_dynamic_rendering_ ? "dynamic" : "render pass object");
     }
   }
@@ -4138,7 +4185,7 @@ VkRenderPass VulkanRenderTargetCache::GetHostRenderTargetsRenderPass(
     subpass_dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
     subpass_dependency_count = 2;
   }
-  // hakuX-Boosted: vulkan_msaa_passes_force_sysmem. A pipeline barrier inside
+  // hakuX-Boosted: turnip_msaa_passes. A pipeline barrier inside
   // a render pass object must be covered by a dependency from the subpass to
   // itself. Turnip ignores self-dependencies when it creates the pass
   // (tu_render_pass_add_subpass_dep) and decides at the barrier, so this
@@ -4350,30 +4397,38 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(
                                     (key.is_depth ? 1 : 0));
     if (!(msaa_logged.fetch_or(logged_bit, std::memory_order_relaxed) &
           logged_bit)) {
-      const bool tiled =
-          std::string(cvars::turnip_debug).find("sysmem") == std::string::npos;
-      if (tiled && msaa_passes_force_sysmem_) {
-        // hakuX-Boosted: vulkan_msaa_passes_force_sysmem keeps the passes
-        // into these targets in sysmem.
+      // hakuX-Boosted: turnip_msaa_passes. Warn only where Turnip may tile a
+      // multisampled pass on a generation not cleared for it.
+      const uint32_t adreno_generation =
+          command_processor_.GetVulkanDevice()->properties().adrenoGeneration;
+      if (turnip_tiling_ && msaa_passes_force_sysmem_) {
         XELOGI(
             "This title creates multisampled render targets ({}x MSAA, {}, "
             "{}x{} host pixels); Turnip's tiled rendering is on and "
-            "vulkan_msaa_passes_force_sysmem keeps the passes into them in "
-            "sysmem",
+            "turnip_msaa_passes keeps the passes into them in sysmem",
             uint32_t(1) << uint32_t(key.msaa_samples),
             key.is_depth ? "depth" : "color", image_create_info.extent.width,
             image_create_info.extent.height);
-      } else if (tiled) {
+      } else if (turnip_tiling_ &&
+                 TurnipMsaaPassesInSysmemOnGeneration(adreno_generation)) {
         XELOGW(
             "This title creates multisampled render targets ({}x MSAA, {}, "
-            "{}x{} host pixels) while Turnip's tiled rendering is on "
-            "(turnip_debug has no 'sysmem'). Multisampled tiled passes are "
-            "known to hang Adreno 8xx: turn on the title's 'Disable MSAA' "
-            "patch if it has one, set vulkan_msaa_passes_force_sysmem = true, "
-            "or set turnip_debug = \"sysmem\".",
+            "{}x{} host pixels) while Turnip may tile them on Adreno "
+            "generation {} (turnip_msaa_passes = 'autotune'). Tiled "
+            "multisampled passes are known to hang Adreno 8xx: set "
+            "turnip_msaa_passes = 'auto', turn on the title's 'Disable MSAA' "
+            "patch if it has one, or set turnip_debug = \"sysmem\".",
             uint32_t(1) << uint32_t(key.msaa_samples),
             key.is_depth ? "depth" : "color", image_create_info.extent.width,
-            image_create_info.extent.height);
+            image_create_info.extent.height, adreno_generation);
+      } else if (turnip_tiling_) {
+        XELOGI(
+            "This title creates multisampled render targets ({}x MSAA, {}, "
+            "{}x{} host pixels); Turnip may tile the passes into them "
+            "(Adreno generation {})",
+            uint32_t(1) << uint32_t(key.msaa_samples),
+            key.is_depth ? "depth" : "color", image_create_info.extent.width,
+            image_create_info.extent.height, adreno_generation);
       } else {
         XELOGI(
             "This title creates multisampled render targets ({}x MSAA, {}, "
@@ -4851,7 +4906,7 @@ VulkanRenderTargetCache::GetHostRenderTargetsFramebuffer(
                               &framebuffer) != VK_SUCCESS) {
     return nullptr;
   }
-  // hakuX-Boosted: vulkan_msaa_passes_force_sysmem. The sample count is part
+  // hakuX-Boosted: turnip_msaa_passes. The sample count is part
   // of the key, so the flag is fixed for the framebuffer's lifetime. Kept
   // for a multisampled key with no attachments too (occlusion queries):
   // which property of a multisampled pass trips the hang is not isolated.
