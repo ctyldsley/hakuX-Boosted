@@ -154,7 +154,7 @@ overhaul, ABI, guard, chain ; ^(seq_|instr_(add|cmp|b|l|st|m|cr)) ; --a64_extend
 # do not). The verify lines read FPCR at every such block and compare.
 fpcr known entry            ; ^(seq_|instr_(f|vmadd|vnmsub|vadd|vsub|vmax|vmin|vr|vc|l|st|b|cmp)) ; --a64_fpcr_known_block_entry=true
 fpcr known entry (verify)   ; ^(seq_|instr_(fc|fm|fn|fr|fs|vmadd|vadd|vr|l|st|b|cmp)) ; --a64_fpcr_known_block_entry=true --a64_fpcr_known_block_entry_verify=true
-fpcr verify only            ; ^(seq_|instr_(fc|fm|b)) ; --a64_fpcr_known_block_entry_verify=true
+fpcr verify only            ; ^(seq_|instr_(fc|fm|b)) ; --a64_fpcr_known_block_entry=false --a64_fpcr_known_block_entry_verify=true
 overhaul, all, chain, fpcr  ; ^(seq_|instr_(add|cmp|b|l|st|f|m|vmadd|vadd|vr)) ; --a64_extended_gpr_pool=true --pin_guest_registers=true --pin_guest_registers_wide=true --pin_guest_registers_flags=true --pin_guest_registers_max_int=10 --pin_guest_registers_max_vec=16 --pin_guest_registers_coalesce=true --register_allocation_elide_copies=true --a64_fuse_compare_branch=true --a64_tight_sequences=true --a64_short_forward_branches=true --a64_short_backward_branches=true --a64_lean_calls=true --a64_linked_calls=true --a64_compact_stackpoint_push=true --eliminate_dead_context_stores=2 --dead_context_stores_over_preempt_checks=true --ppc_rlw_narrow_rotate=true --a64_address_fixup_bit_tests=true --a64_stack_access_no_fixup=true --simplification_skip_unchanged_blocks=true --a64_thunk_fpcr_compare=true --ppc_mcrf_copies_field=true --propagate_context_constants=true --a64_frame_chain=true --a64_fpcr_known_block_entry=true --a64_fpcr_known_block_entry_verify=true
 
 # The third round: eighteen host registers (a64_scratch_gpr_pool) and guest
@@ -200,3 +200,26 @@ before jit-speed defaults  ; . ; --a64_tight_sequences=false --a64_fuse_compare_
 # without the scanner's part.
 jump tables off             ; ^seq_ ; --ppc_jump_tables=false
 jump tables, scanner as before ; ^seq_ ; --ppc_jump_tables_extend_functions=false
+
+# translator-lean (boosted/notes/translator-lean.md): five settings, on by
+# default, so the reference run has them all and the lines above run with
+# them; each line here takes one away (or tests its retry), and the last
+# puts the translator back as it was before them, over everything. Their
+# own tests are seq_fpcr_loops.s, seq_ordered_unaligned.s,
+# seq_address_extend.s and seq_msr_reservation.s. "fpcr verify only" above
+# names a64_fpcr_known_block_entry=false since that became the default; with
+# it the checks still cover the blocks planned at loop heads.
+lean: msr barrier back      ; ^(seq_|instr_(l|st|m|b|add|cmp)) ; --ppc_msr_no_barrier=false
+lean: local branches long   ; ^(seq_|instr_(l|st|b|cmp|f|v)|instr__gen_f) ; --a64_short_local_branches=false
+lean: bit tests long        ; ^(seq_|instr_(l|st|b|cmp|f|v|add|rl)|instr__gen_f) ; --a64_short_branches_test_bit_test_retry=true
+lean: ordered inline        ; ^(seq_|instr_(l|st|dcb|f|m)) ; --a64_guest_memory_order=2 --a64_ordered_access_out_of_line=false
+lean: ordered, emit twice   ; ^(seq_|instr_(l|st|dcb|f)) ; --a64_guest_memory_order=2 --a64_short_forward_branches_test_retry=true
+lean: ordered, bit tests    ; ^(seq_|instr_(l|st|dcb|f)) ; --a64_guest_memory_order=2 --a64_short_branches_test_bit_test_retry=true
+lean: extend copied         ; ^(seq_|instr_(l|st|dcb|f|m|v)) ; --a64_fold_address_extend=false
+lean: fpcr, no loop plan    ; ^(seq_|instr_(f|vmadd|vnmsub|vadd|vsub|vmax|vmin|vr|vc|l|st|b|cmp)) ; --a64_fpcr_planned_loop_entry=false
+lean: fpcr as before        ; ^(seq_|instr_(f|vmadd|vnmsub|vadd|vsub|vmax|vmin|vr|vc|l|st|b|cmp)) ; --a64_fpcr_planned_loop_entry=false --a64_fpcr_known_block_entry=false
+lean: fpcr (verify)         ; ^(seq_|instr_(fc|fm|fn|fr|fs|vmadd|vadd|vr|l|st|b|cmp)) ; --a64_fpcr_known_block_entry_verify=true
+lean: fpcr, preempt (verify) ; ^(seq_|instr_(f|vmadd|vadd|b|cmp)) ; --guest_scheduler=true --pin_guest_registers_stress=true --a64_fpcr_known_block_entry_verify=true
+lean: all, order 2, 18 regs ; ^(seq_|instr_(add|cmp|b|l|st|dcb|f|m|v)) ; --a64_guest_memory_order=2 --a64_extended_gpr_pool=true --a64_scratch_gpr_pool=true --a64_stack_access_no_fixup=true --a64_address_fixup_bit_tests=true --pin_guest_registers_stress=true --a64_fpcr_known_block_entry_verify=true --a64_pin_verify=true
+lean: order 2, 16k          ; ^(seq_|instr_(l|st|dcb|f)) ; --a64_guest_memory_order=2 --a64_stack_access_no_fixup=true #16k
+before translator-lean      ; . ; --ppc_msr_no_barrier=false --a64_short_local_branches=false --a64_ordered_access_out_of_line=false --a64_fold_address_extend=false --a64_fpcr_planned_loop_entry=false --a64_fpcr_known_block_entry=false

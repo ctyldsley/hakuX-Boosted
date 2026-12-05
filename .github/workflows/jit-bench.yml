@@ -81,7 +81,11 @@ jobs:
           git fetch --no-tags origin "+refs/heads/$BASE_BRANCH:refs/remotes/origin/$BASE_BRANCH"
           if [ -n "$INPUT_BASE" ]; then
             git fetch --no-tags origin "$INPUT_BASE" || true
-            base=$(git rev-parse "origin/$INPUT_BASE" 2> /dev/null || git rev-parse "$INPUT_BASE")
+            # hakuX-Boosted (translator-lean): --verify, so that a commit
+            # (which has no origin/ name) is taken as itself; without it the
+            # first rev-parse printed the name it could not resolve.
+            base=$(git rev-parse --verify --quiet "origin/$INPUT_BASE^{commit}" ||
+                   git rev-parse --verify "$INPUT_BASE^{commit}")
           else
             base=$(git merge-base HEAD "origin/$BASE_BRANCH")
           fi
