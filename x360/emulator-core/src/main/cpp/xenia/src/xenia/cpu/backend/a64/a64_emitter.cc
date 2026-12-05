@@ -99,6 +99,23 @@ DEFINE_bool(
     "test (tbz, tbnz) a second time with the bit tests long and the other "
     "branches short, as a function between 32 KiB and 1 MiB is.",
     "a64");
+// hakuX-Boosted (translator-lean): see A64Emitter::AttemptCannotBePlaced.
+DEFINE_bool(
+    a64_short_branches_stop_early, true,
+    "With a64_short_forward_branches, an attempt at a function stops as soon "
+    "as its code passes what a short branch or literal load it has used is "
+    "certain to reach (32 KiB for a bit test, 1 MiB for the rest): the "
+    "function is emitted again whatever the rest holds, so the rest is not "
+    "emitted only to be thrown away. The code kept is the same; a large "
+    "function is translated sooner. Takes effect for functions translated "
+    "after it is set.",
+    "a64");
+DEFINE_bool(
+    a64_short_branches_test_stop_early, false,
+    "For the translator's tests: with a64_short_branches_stop_early, stop an "
+    "attempt that used a short branch or a literal load once its code passes "
+    "64 bytes, as an attempt at a function too large for them is stopped.",
+    "a64");
 
 // hakuX-Boosted: strict guest memory ordering, a diagnostic for the
 // ARM64-only faults (device-logs/gears-freeze/ANALYSIS-2.md section 2.4).
@@ -1429,6 +1446,12 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
         return false;
       }
       instr = new_tail;
+      // hakuX-Boosted (translator-lean): a64_short_branches_stop_early. The
+      // caller emits the function again from here, as after an assembler
+      // error above.
+      if (AttemptCannotBePlaced()) {
+        return false;
+      }
     }
 
     // hakuX-Boosted: a64_fpcr_known_block_entry, what the next block
@@ -1662,6 +1685,26 @@ bool A64Emitter::IsNearBoundLabel(const Xbyak_aarch64::Label& label,
   }
   const size_t here = getSize();
   return here >= it->second && here - it->second <= max_distance;
+}
+
+// hakuX-Boosted (translator-lean): a64_short_branches_stop_early. True once
+// this attempt has used a short branch or a literal load and its code has
+// passed what that is certain to reach. Code is only ever added, so the
+// function will be at least this long, and Emit (GuestFunction) would emit
+// it again whatever the rest held: the same attempt follows (bit tests long
+// below 1 MiB, everything long above) as if the whole had been emitted.
+bool A64Emitter::AttemptCannotBePlaced() const {
+  if (!cvars::a64_short_branches_stop_early) {
+    return false;
+  }
+  const size_t size = getSize();
+  const bool used_short = used_short_forward19_ || used_short_forward14_ ||
+                          !call_literals_.empty() || !v128_literals_.empty();
+  if (cvars::a64_short_branches_test_stop_early) {
+    return used_short && size > 64;
+  }
+  return (used_short_forward14_ && size > kNearBranch14) ||
+         (used_short && size > kNearBranch19);
 }
 
 bool A64Emitter::UseShortBranch(const Xbyak_aarch64::Label& label,

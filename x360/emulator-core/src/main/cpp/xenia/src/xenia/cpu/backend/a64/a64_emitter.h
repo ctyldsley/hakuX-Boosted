@@ -502,6 +502,8 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   // this attempt at the function allows that (see Emit: a function too
   // large for it is emitted a second time without).
   bool UseShortBranch(const Xbyak_aarch64::Label& label, size_t max_distance);
+  // hakuX-Boosted (translator-lean): a64_short_branches_stop_early.
+  bool AttemptCannotBePlaced() const;
   std::unordered_set<const Xbyak_aarch64::Label*> block_labels_;
   bool short_forward_ok_ = false;
   // hakuX-Boosted (translator-lean): a64_short_local_branches (any label of
