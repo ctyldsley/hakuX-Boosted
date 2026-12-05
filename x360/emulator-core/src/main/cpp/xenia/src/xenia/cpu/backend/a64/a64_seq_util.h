@@ -31,6 +31,7 @@ DECLARE_bool(a64_address_fixup_bit_tests);  // hakuX-Boosted
 // hakuX-Boosted (translator-lean):
 DECLARE_bool(a64_ordered_access_out_of_line);
 DECLARE_bool(a64_fold_address_extend);
+DECLARE_bool(a64_permute_constant_control);  // hakuX-Boosted
 
 #if XE_COMPILER_MSVC
 #include <intrin.h>
@@ -254,6 +255,8 @@ inline void LoadV128Const(A64Emitter& e, int vreg_idx, const vec128_t& val,
              LSL, 24);
     } else if (IsFmov32Imm(splat_f32)) {
       e.fmov(VReg(vreg_idx).s4, splat_f32);
+    } else if (e.LoadV128Literal(vreg_idx, val)) {
+      // hakuX-Boosted (translator-lean): a64_v128_literal_pool.
     } else {
       e.mov(WReg(gpr_scratch_idx), splat_u32);
       e.dup(VReg(vreg_idx).s4, WReg(gpr_scratch_idx));
@@ -273,6 +276,8 @@ inline void LoadV128Const(A64Emitter& e, int vreg_idx, const vec128_t& val,
       e.movi(VReg2D(vreg_idx), val.low);
     } else if (IsFmov64Imm(splat_f64)) {
       e.fmov(VReg(vreg_idx).d2, splat_f64);
+    } else if (e.LoadV128Literal(vreg_idx, val)) {
+      // hakuX-Boosted (translator-lean): a64_v128_literal_pool.
     } else {
       e.mov(XReg(gpr_scratch_idx), splat_u64);
       e.dup(VReg(vreg_idx).d2, XReg(gpr_scratch_idx));
@@ -280,6 +285,11 @@ inline void LoadV128Const(A64Emitter& e, int vreg_idx, const vec128_t& val,
     return;
   }
 
+  // hakuX-Boosted (translator-lean): a64_v128_literal_pool, one ldr from
+  // the function's constants where it is allowed.
+  if (e.LoadV128Literal(vreg_idx, val)) {
+    return;
+  }
   // Fallback
   e.mov(XReg(gpr_scratch_idx), val.low);
   e.fmov(DReg(vreg_idx), XReg(gpr_scratch_idx));

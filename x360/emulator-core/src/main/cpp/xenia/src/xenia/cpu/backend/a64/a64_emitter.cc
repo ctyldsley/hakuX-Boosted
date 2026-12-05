@@ -160,6 +160,26 @@ DEFINE_bool(
     "a scratch register first: one instruction less at each. Takes effect "
     "for functions translated after it is set.",
     "a64");
+// hakuX-Boosted (translator-lean): see A64Emitter::LoadV128Literal.
+DEFINE_bool(
+    a64_v128_literal_pool, true,
+    "A 128-bit constant that no single vector instruction can make (a vperm "
+    "control, a mask, a table row) is loaded from the function's own "
+    "constants with one ldr, where it was built 16 bits at a time in a "
+    "general register and moved over: up to ten instructions. Each value is "
+    "stored once per function, after its code. Within the same rules as "
+    "a64_linked_calls' literals: a function too large for the load to be "
+    "certain to reach is emitted again without. Takes effect for functions "
+    "translated after it is set.",
+    "a64");
+// hakuX-Boosted (translator-lean): see PERMUTE_V128 in a64_seq_vector.cc.
+DEFINE_bool(
+    a64_permute_constant_control, true,
+    "A vperm whose control vector is a constant has its byte indices "
+    "converted to the host's order when it is translated, not each time it "
+    "runs: four instructions less at each. Takes effect for functions "
+    "translated after it is set.",
+    "a64");
 
 // hakuX-Boosted: see ComputeMemoryAddress in a64_seq_util.h.
 DEFINE_bool(
@@ -480,16 +500,18 @@ bool A64Emitter::Emit(GuestFunction* function, hir::HIRBuilder* builder,
       emitted = Emit(builder, func_info);
     } catch (const Xbyak_aarch64::Error& e) {
       if (!(used_short_forward19_ || used_short_forward14_ ||
-            !call_literals_.empty())) {
+            !call_literals_.empty() || !v128_literals_.empty())) {
         XELOGE("A64: assembler error while emitting guest function {:08X}: {}",
                current_guest_function_, e.what());
       }
       emitted = false;
     }
     // (A linked call's literal load has the reach of a conditional
-    // branch and is retried on the same terms.)
+    // branch and is retried on the same terms; so has a 128-bit
+    // constant's, a64_v128_literal_pool.)
     const bool used_short = used_short_forward19_ || used_short_forward14_ ||
-                            !call_literals_.empty();
+                            !call_literals_.empty() ||
+                            !v128_literals_.empty();
     if (!used_short) {
       break;
     }
@@ -668,6 +690,7 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
                          ? nullptr
                          : &builder->pin_home_verify();
   call_literals_.clear();
+  v128_literals_.clear();  // hakuX-Boosted (translator-lean)
   pins_.clear();
   pins_live_ = false;
   pin_verify_ = cvars::a64_pin_verify;
@@ -1515,6 +1538,21 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
     compiler::translation_stats.linked_call_sites.fetch_add(
         linked, std::memory_order_relaxed);
   }
+  // hakuX-Boosted (translator-lean): a64_v128_literal_pool, the function's
+  // 128-bit constants, 16 bytes each on a 16-byte boundary, the low half
+  // first (as ldr q puts it in the register's low 64 bits).
+  if (!v128_literals_.empty()) {
+    while (getSize() & 15) {
+      nop();
+    }
+    for (const auto& literal : v128_literals_) {
+      L(*literal.label);
+      dd(static_cast<uint32_t>(literal.low));
+      dd(static_cast<uint32_t>(literal.low >> 32));
+      dd(static_cast<uint32_t>(literal.high));
+      dd(static_cast<uint32_t>(literal.high >> 32));
+    }
+  }
   code_offsets.tail = getSize();
 
   // Fill in EmitFunctionInfo metrics.
@@ -2094,6 +2132,30 @@ void A64Emitter::EmitCallReturnAddress() {
   if (!(x0_const_valid_ && x0_const_ == address)) {
     mov(x0, address);
   }
+}
+
+// hakuX-Boosted (translator-lean): a64_v128_literal_pool. Only while a
+// guest function is being emitted with literals allowed (not in the
+// helpers' thunks, not in the attempt at a function too large for the load
+// to reach): the constants are emitted after the function's tail code,
+// which every sequence's and every tail item's loads precede.
+bool A64Emitter::LoadV128Literal(int vreg_idx, const vec128_t& value) {
+  if (!cvars::a64_v128_literal_pool || !call_literals_allowed_) {
+    return false;
+  }
+  Xbyak_aarch64::Label* label = nullptr;
+  for (const auto& literal : v128_literals_) {
+    if (literal.low == value.low && literal.high == value.high) {
+      label = literal.label;
+      break;
+    }
+  }
+  if (!label) {
+    label = &NewCachedLabel();
+    v128_literals_.push_back({value.low, value.high, label});
+  }
+  ldr(Xbyak_aarch64::QReg(vreg_idx), *label);
+  return true;
 }
 
 void A64Emitter::EmitLoadCallTarget(uint64_t host_address) {

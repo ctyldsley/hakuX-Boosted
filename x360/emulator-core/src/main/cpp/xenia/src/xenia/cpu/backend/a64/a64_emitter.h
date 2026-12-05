@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "xenia/base/arena.h"
+#include "xenia/base/vec128.h"  // hakuX-Boosted (translator-lean)
 #include "xenia/cpu/backend/code_cache_base.h"
 #include "xenia/cpu/function.h"
 #include "xenia/cpu/function_trace_data.h"
@@ -237,6 +238,10 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   // mode, set that mode (through x17, or x16 when |cond_idx| is 17).
   void PrepareFpcrForBranch(const Xbyak_aarch64::Label& label,
                             int cond_idx = -1);
+  // hakuX-Boosted (translator-lean): a64_v128_literal_pool. Loads |value|
+  // into q|vreg_idx| from the function's constants and returns true, or
+  // returns false (emitting nothing) where that is not allowed.
+  bool LoadV128Literal(int vreg_idx, const vec128_t& value);
   bool IsFeatureEnabled(uint64_t feature_flag) const {
     return (feature_flags_ & feature_flag) == feature_flag;
   }
@@ -530,6 +535,15 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   // Cleared for the second attempt at a function too large for a literal
   // load to be certain to reach.
   bool call_literals_allowed_ = false;
+  // hakuX-Boosted (translator-lean): a64_v128_literal_pool, the function's
+  // 128-bit constants (one entry per value), emitted after its call
+  // literals.
+  struct V128Literal {
+    uint64_t low;
+    uint64_t high;
+    Xbyak_aarch64::Label* label;
+  };
+  std::vector<V128Literal> v128_literals_;
   // x0 <- the return address for the call being emitted.
   void EmitCallReturnAddress();
   // x9 <- the host address of a function that has code: three instructions
