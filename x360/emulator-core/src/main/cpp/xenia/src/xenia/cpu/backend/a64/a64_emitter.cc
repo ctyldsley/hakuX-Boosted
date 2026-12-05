@@ -150,6 +150,14 @@ DEFINE_bool(
     "The same instructions run either way. Takes effect for functions "
     "translated after it is set.",
     "a64");
+// hakuX-Boosted (translator-lean): see GuestOrderedAccess in a64_seq_util.h.
+DEFINE_bool(
+    a64_ordered_access_constant_alignment, true,
+    "With a64_guest_memory_order = 2, an ordered load or store at a constant "
+    "address (a global variable's) has its alignment known when it is "
+    "translated: only the path it takes is emitted, without the test and "
+    "branch. Takes effect for functions translated after it is set.",
+    "a64");
 // hakuX-Boosted (translator-lean): see ComputeGuestAddress in
 // a64_seq_util.h.
 DEFINE_bool(

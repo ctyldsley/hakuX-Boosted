@@ -32,6 +32,7 @@ DECLARE_bool(a64_address_fixup_bit_tests);  // hakuX-Boosted
 DECLARE_bool(a64_ordered_access_out_of_line);
 DECLARE_bool(a64_fold_address_extend);
 DECLARE_bool(a64_permute_constant_control);  // hakuX-Boosted
+DECLARE_bool(a64_ordered_access_constant_alignment);  // hakuX-Boosted
 
 #if XE_COMPILER_MSVC
 #include <intrin.h>
@@ -529,6 +530,11 @@ inline XReg ComputeMemoryAddressOffset(A64Emitter& e, const I64Op& guest,
 struct GuestAddress {
   XReg reg;
   bool extend;
+  // a64_ordered_access_constant_alignment: the guest address, when it is a
+  // constant (|reg| then holds it, or it fixed up, as ComputeMemoryAddress
+  // leaves it).
+  bool constant = false;
+  uint32_t constant_value = 0;
   GuestAddress(const XReg& r) : reg(r), extend(false) {}  // NOLINT
   GuestAddress(const XReg& r, bool ext) : reg(r), extend(ext) {}
   int getIdx() const { return reg.getIdx(); }
@@ -552,7 +558,12 @@ inline GuestAddress ComputeGuestAddress(A64Emitter& e, const I64Op& guest) {
       return GuestAddress(src, true);
     }
   }
-  return GuestAddress(ComputeMemoryAddress(e, guest));
+  GuestAddress address(ComputeMemoryAddress(e, guest));
+  if (guest.is_constant) {
+    address.constant = true;
+    address.constant_value = static_cast<uint32_t>(guest.constant());
+  }
+  return address;
 }
 
 // Calls fn with the operand for the plain access at [membase + address].
@@ -655,6 +666,25 @@ inline void GuestOrderedAccess(A64Emitter& e, const GuestAddress& addr,
   if (size <= 1) {
     GuestOrderedBase(e, addr);
     ordered_op();
+    return;
+  }
+  // hakuX-Boosted (translator-lean): a64_ordered_access_constant_alignment.
+  // A constant address (a global's) is aligned or not when it is
+  // translated, so only the path it takes is emitted, without the test.
+  // (The fix-up of 0xE0000000+ adds 0x1000, which keeps the alignment.)
+  if (addr.constant && cvars::a64_ordered_access_constant_alignment) {
+    if ((addr.constant_value & (size - 1)) == 0) {
+      GuestOrderedBase(e, addr);
+      ordered_op();
+    } else {
+      if (is_store) {
+        e.dmb(Xbyak_aarch64::ISH);
+      }
+      plain_op();
+      if (!is_store) {
+        e.dmb(Xbyak_aarch64::ISHLD);
+      }
+    }
     return;
   }
   if (cvars::a64_ordered_access_out_of_line) {

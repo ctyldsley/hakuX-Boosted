@@ -132,3 +132,32 @@ fo1_loop:
   #_ REGISTER_OUT r7 92
   #_ REGISTER_OUT r9 92
   #_ REGISTER_OUT r4 0x10002109
+
+# Constant addresses (built in the same block, so the translator sees
+# them): a64_ordered_access_constant_alignment emits only the path each
+# takes, ordered when aligned and plain with a barrier when not.
+test_ordered_constant_addresses:
+  #_ REGISTER_IN r5 0x12345678
+  #_ REGISTER_IN r10 0x0123456789ABCDEF
+  lis r4, 0x1000
+  ori r4, r4, 0x2201
+  stw r5, 0(r4)
+  lwz r6, 0(r4)
+  sth r5, 4(r4)
+  lhz r7, 4(r4)
+  lis r9, 0x1000
+  ori r9, r9, 0x2210
+  stw r5, 0(r9)
+  lwz r8, 0(r9)
+  std r10, 4(r9)
+  ld r11, 4(r9)
+  std r10, 8(r9)
+  ld r12, 8(r9)
+  lbz r14, 3(r9)
+  blr
+  #_ REGISTER_OUT r6 0x12345678
+  #_ REGISTER_OUT r7 0x5678
+  #_ REGISTER_OUT r8 0x12345678
+  #_ REGISTER_OUT r11 0x0123456789ABCDEF
+  #_ REGISTER_OUT r12 0x0123456789ABCDEF
+  #_ REGISTER_OUT r14 0x78
