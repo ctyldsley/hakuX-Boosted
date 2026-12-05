@@ -2303,6 +2303,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       s.last_report_ns = now;
     } else if (now - s.last_report_ns >= 1000000000ull) {
       const double f = static_cast<double>(s.frames);
+      // hakuX-Boosted: rp_sysmem_pinned appended at the end, after the fields
+      // tools/gpu-window.py reads (vulkan_msaa_passes_force_sysmem).
       XELOGI(
           "VkFrameSync: {} frames | per frame: awaits={:.1f} await={:.1f}ms "
           "submissions={:.1f} resolves={:.1f} memexport_awaits={:.1f} "
@@ -2310,7 +2312,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
           "| submit->fence avg={:.1f}ms max={:.1f}ms | blocking={:.1f} "
           "delta avg={:.2f} | gpu exec avg={:.1f}ms max={:.1f}ms "
           "gap avg={:.1f}ms | resolve_ms={:.2f} avg={:.3f} max={:.2f} "
-          "dropped={} | draws={:.0f} rp_begins={:.0f} splits={:.1f}",
+          "dropped={} | draws={:.0f} rp_begins={:.0f} splits={:.1f} "
+          "rp_sysmem_pinned={:.0f}",
           s.frames, s.awaits / f, s.await_ns / f / 1e6, s.submissions / f,
           s.resolves / f, s.memexport_awaits / f, s.readback_awaits / f,
           s.sub_completions
@@ -2333,7 +2336,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
                     static_cast<double>(s.resolve_gpu_samples) / 1e6
               : 0.0,
           s.resolve_gpu_max_ns / 1e6, s.resolve_ts_dropped, s.draws / f,
-          s.render_pass_begins / f, s.primary_buffer_splits / f);
+          s.render_pass_begins / f, s.primary_buffer_splits / f,
+          s.render_pass_begins_sysmem_pinned / f);
       // Per-render-pass-bucket GPU time (key: WxH, bit31 = ownership transfer).
       if (!pass_bucket_stats_.empty()) {
         for (const auto& kv : pass_bucket_stats_) {
@@ -3330,9 +3334,40 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
                                                   VK_SUBPASS_CONTENTS_INLINE);
   }
   in_render_pass_ = true;
+  // hakuX-Boosted: vulkan_msaa_passes_force_sysmem.
+  PinRenderPassToSysmemIfNeeded(framebuffer);
 
   // Resume any pending ZPD segment now that the pass is open.
   OpenQuerySegment(false);
+}
+
+void VulkanCommandProcessor::PinRenderPassToSysmemIfNeeded(
+    const VulkanRenderTargetCache::Framebuffer* framebuffer) {
+  if (!framebuffer || !framebuffer->keep_in_sysmem) {
+    return;
+  }
+  // hakuX-Boosted: vulkan_msaa_passes_force_sysmem. One execution-only memory
+  // barrier, not none: Mesa's vk_common_CmdPipelineBarrier carries the stage
+  // masks over only inside the barriers it converts, so a call with no
+  // barriers reaches Turnip's tu_barrier with no stages and changes nothing.
+  VkMemoryBarrier pin_barrier;
+  pin_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  pin_barrier.pNext = nullptr;
+  pin_barrier.srcAccessMask = 0;
+  pin_barrier.dstAccessMask = 0;
+  deferred_command_buffer_.CmdVkPipelineBarrier(
+      VulkanRenderTargetCache::kSysmemPinSrcStageMask,
+      VulkanRenderTargetCache::kSysmemPinDstStageMask, 0, 1, &pin_barrier, 0,
+      nullptr, 0, nullptr);
+  ++vk_frame_sync_stats_.render_pass_begins_sysmem_pinned;
+  static bool pin_logged = false;
+  if (!pin_logged) {
+    pin_logged = true;
+    XELOGI(
+        "vulkan_msaa_passes_force_sysmem: first multisampled render pass "
+        "kept in sysmem ({}x{} host pixels)",
+        framebuffer->host_extent.width, framebuffer->host_extent.height);
+  }
 }
 
 void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
@@ -3440,6 +3475,8 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
                                                   VK_SUBPASS_CONTENTS_INLINE);
   }
   in_render_pass_ = true;
+  // hakuX-Boosted: vulkan_msaa_passes_force_sysmem.
+  PinRenderPassToSysmemIfNeeded(framebuffer);
 
   OpenQuerySegment(false);
 }

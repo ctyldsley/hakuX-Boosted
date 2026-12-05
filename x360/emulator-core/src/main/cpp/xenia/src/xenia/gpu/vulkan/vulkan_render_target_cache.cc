@@ -44,6 +44,24 @@ DECLARE_bool(vulkan_dynamic_rendering);
 DECLARE_string(turnip_debug);
 #endif
 
+// hakuX-Boosted: tiled (GMEM) rendering for every pass but the multisampled
+// ones. Tiled multisampled passes hang the Adreno 830 (x360/docs/
+// a830-gmem-msaa-plan.md); single-sample tiled passes run. Turnip decides
+// sysmem or GMEM per render pass instance, and a non-framebuffer-space
+// pipeline barrier inside the pass makes it sysmem. With this on, every pass
+// into a multisampled target records one such barrier (no GPU cost, see
+// kSysmemPinSrcStageMask), so turnip_debug = '' can leave the rest to
+// Turnip's autotuner. Turnip only; off by default until measured on the
+// tablet. boosted/notes/gpu-tiled.md has the reasoning and the test plan.
+DEFINE_bool(
+    vulkan_msaa_passes_force_sysmem, false,
+    "Turnip only: render every multisampled render pass in sysmem (untiled) "
+    "and let Turnip choose tiled (GMEM) or sysmem for the others. Use with "
+    "turnip_debug = '' (with 'sysmem' in turnip_debug every pass is sysmem "
+    "anyway and this does nothing). Tiled multisampled passes hang the "
+    "Adreno 830; single-sample tiled passes do not.",
+    "Vulkan");
+
 DEFINE_bool(
     vulkan_in_pass_resolve_debug_read_usage, false,
     "DEBUG probe: declare shared memory as kRead rather than "
@@ -499,6 +517,39 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
 
   use_dynamic_rendering_ =
       cvars::vulkan_dynamic_rendering && device_properties.dynamicRendering;
+  // hakuX-Boosted: vulkan_msaa_passes_force_sysmem. Only Turnip is known to
+  // act on the barrier (read in its source, tu_barrier), and inside dynamic
+  // rendering a barrier with stages outside framebuffer space is outside the
+  // Vulkan spec (VUID-vkCmdPipelineBarrier-srcStageMask-09556), so no other
+  // driver gets it. With 'sysmem' in turnip_debug every pass is sysmem
+  // already, and leaving the barrier out keeps that config exactly as before.
+  msaa_passes_force_sysmem_ = false;
+  if (cvars::vulkan_msaa_passes_force_sysmem) {
+    const bool turnip =
+        device_properties.driverID == VK_DRIVER_ID_MESA_TURNIP;
+    bool all_sysmem = false;
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+    all_sysmem =
+        std::string(cvars::turnip_debug).find("sysmem") != std::string::npos;
+#endif
+    if (!turnip) {
+      XELOGI(
+          "vulkan_msaa_passes_force_sysmem: not applied, the driver is not "
+          "Turnip (driverID {})",
+          uint32_t(device_properties.driverID));
+    } else if (all_sysmem) {
+      XELOGI(
+          "vulkan_msaa_passes_force_sysmem: not applied, turnip_debug has "
+          "'sysmem' so every pass is sysmem already");
+    } else {
+      msaa_passes_force_sysmem_ = true;
+      XELOGI(
+          "vulkan_msaa_passes_force_sysmem: on. Multisampled render passes "
+          "carry a pipeline barrier that keeps them in sysmem; Turnip chooses "
+          "tiled or sysmem for the rest ({} rendering)",
+          use_dynamic_rendering_ ? "dynamic" : "render pass object");
+    }
+  }
   local_read_attachments_ =
       cvars::vulkan_in_pass_resolve && cvars::vulkan_dynamic_rendering &&
       device_properties.dynamicRendering &&
@@ -4067,21 +4118,44 @@ VkRenderPass VulkanRenderTargetCache::GetHostRenderTargetsRenderPass(
     dependency_stage_mask |= VulkanRenderTarget::kColorDrawStageMask;
     dependency_access_mask |= VulkanRenderTarget::kColorDrawAccessMask;
   }
-  VkSubpassDependency subpass_dependencies[2];
-  subpass_dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-  subpass_dependencies[0].dstSubpass = 0;
-  subpass_dependencies[0].srcStageMask = dependency_stage_mask;
-  subpass_dependencies[0].dstStageMask = dependency_stage_mask;
-  subpass_dependencies[0].srcAccessMask = dependency_access_mask;
-  subpass_dependencies[0].dstAccessMask = dependency_access_mask;
-  subpass_dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-  subpass_dependencies[1].srcSubpass = 0;
-  subpass_dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-  subpass_dependencies[1].srcStageMask = dependency_stage_mask;
-  subpass_dependencies[1].dstStageMask = dependency_stage_mask;
-  subpass_dependencies[1].srcAccessMask = dependency_access_mask;
-  subpass_dependencies[1].dstAccessMask = dependency_access_mask;
-  subpass_dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+  // hakuX-Boosted: a third slot for the sysmem pin's self-dependency.
+  VkSubpassDependency subpass_dependencies[3];
+  uint32_t subpass_dependency_count = 0;
+  if (key.depth_and_color_used) {
+    subpass_dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    subpass_dependencies[0].dstSubpass = 0;
+    subpass_dependencies[0].srcStageMask = dependency_stage_mask;
+    subpass_dependencies[0].dstStageMask = dependency_stage_mask;
+    subpass_dependencies[0].srcAccessMask = dependency_access_mask;
+    subpass_dependencies[0].dstAccessMask = dependency_access_mask;
+    subpass_dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    subpass_dependencies[1].srcSubpass = 0;
+    subpass_dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    subpass_dependencies[1].srcStageMask = dependency_stage_mask;
+    subpass_dependencies[1].dstStageMask = dependency_stage_mask;
+    subpass_dependencies[1].srcAccessMask = dependency_access_mask;
+    subpass_dependencies[1].dstAccessMask = dependency_access_mask;
+    subpass_dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    subpass_dependency_count = 2;
+  }
+  // hakuX-Boosted: vulkan_msaa_passes_force_sysmem. A pipeline barrier inside
+  // a render pass object must be covered by a dependency from the subpass to
+  // itself. Turnip ignores self-dependencies when it creates the pass
+  // (tu_render_pass_add_subpass_dep) and decides at the barrier, so this
+  // alone changes nothing. Every key with the same sample count gets the same
+  // dependencies, so passes that differ only in load ops stay compatible with
+  // each other's pipelines.
+  if (msaa_passes_force_sysmem_ &&
+      key.msaa_samples != xenos::MsaaSamples::k1X) {
+    VkSubpassDependency& pin = subpass_dependencies[subpass_dependency_count++];
+    pin.srcSubpass = 0;
+    pin.dstSubpass = 0;
+    pin.srcStageMask = kSysmemPinSrcStageMask;
+    pin.dstStageMask = kSysmemPinDstStageMask;
+    pin.srcAccessMask = 0;
+    pin.dstAccessMask = 0;
+    pin.dependencyFlags = 0;
+  }
 
   VkRenderPassCreateInfo render_pass_create_info;
   render_pass_create_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -4092,10 +4166,9 @@ VkRenderPass VulkanRenderTargetCache::GetHostRenderTargetsRenderPass(
   render_pass_create_info.pAttachments = attachments;
   render_pass_create_info.subpassCount = 1;
   render_pass_create_info.pSubpasses = &subpass;
-  render_pass_create_info.dependencyCount =
-      key.depth_and_color_used ? uint32_t(xe::countof(subpass_dependencies))
-                               : 0;
-  render_pass_create_info.pDependencies = subpass_dependencies;
+  render_pass_create_info.dependencyCount = subpass_dependency_count;
+  render_pass_create_info.pDependencies =
+      subpass_dependency_count ? subpass_dependencies : nullptr;
 
   const ui::vulkan::VulkanDevice* const vulkan_device =
       command_processor_.GetVulkanDevice();
@@ -4279,13 +4352,25 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(
           logged_bit)) {
       const bool tiled =
           std::string(cvars::turnip_debug).find("sysmem") == std::string::npos;
-      if (tiled) {
+      if (tiled && msaa_passes_force_sysmem_) {
+        // hakuX-Boosted: vulkan_msaa_passes_force_sysmem keeps the passes
+        // into these targets in sysmem.
+        XELOGI(
+            "This title creates multisampled render targets ({}x MSAA, {}, "
+            "{}x{} host pixels); Turnip's tiled rendering is on and "
+            "vulkan_msaa_passes_force_sysmem keeps the passes into them in "
+            "sysmem",
+            uint32_t(1) << uint32_t(key.msaa_samples),
+            key.is_depth ? "depth" : "color", image_create_info.extent.width,
+            image_create_info.extent.height);
+      } else if (tiled) {
         XELOGW(
             "This title creates multisampled render targets ({}x MSAA, {}, "
             "{}x{} host pixels) while Turnip's tiled rendering is on "
             "(turnip_debug has no 'sysmem'). Multisampled tiled passes are "
             "known to hang Adreno 8xx: turn on the title's 'Disable MSAA' "
-            "patch if it has one, or set turnip_debug = \"sysmem\".",
+            "patch if it has one, set vulkan_msaa_passes_force_sysmem = true, "
+            "or set turnip_debug = \"sysmem\".",
             uint32_t(1) << uint32_t(key.msaa_samples),
             key.is_depth ? "depth" : "color", image_create_info.extent.width,
             image_create_info.extent.height);
@@ -4766,10 +4851,18 @@ VulkanRenderTargetCache::GetHostRenderTargetsFramebuffer(
                               &framebuffer) != VK_SUCCESS) {
     return nullptr;
   }
+  // hakuX-Boosted: vulkan_msaa_passes_force_sysmem. The sample count is part
+  // of the key, so the flag is fixed for the framebuffer's lifetime. Kept
+  // for a multisampled key with no attachments too (occlusion queries):
+  // which property of a multisampled pass trips the hang is not isolated.
+  const bool keep_in_sysmem =
+      msaa_passes_force_sysmem_ &&
+      render_pass_key.msaa_samples != xenos::MsaaSamples::k1X;
   // Creates at a persistent location - safe to use pointers.
   return &framebuffers_
               .emplace(std::piecewise_construct, std::forward_as_tuple(key),
-                       std::forward_as_tuple(framebuffer, host_extent))
+                       std::forward_as_tuple(framebuffer, host_extent,
+                                             keep_in_sysmem))
               .first->second;
 }
 
