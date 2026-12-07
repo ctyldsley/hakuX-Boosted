@@ -33,6 +33,13 @@
 #   STOP_EARLY  1 (the default): when the reference or its second run fails,
 #             the lines are not run, since a comparison with a broken
 #             reference says nothing; 0 runs them anyway
+#   REFERENCE_MAX_TESTS  MAX_TESTS (see run-tests.sh) for the reference and
+#             its second run only, the lines keeping MAX_TESTS. Under qemu
+#             a suite of 15,000 tests run whole is one process on one core
+#             for minutes while the others idle; sliced, it is spread over
+#             them. Each test's state is the same either way (the 16 KiB
+#             lines, sliced, have always been compared with a reference
+#             that was not).
 set -uo pipefail
 export LC_ALL=C
 runner=$1
@@ -127,7 +134,7 @@ run() {
   return "$status"
 }
 
-r_max=${MAX_TESTS:-}; r_wrapper=${WRAPPER:-}; r_ref=""; r_ignore=""
+r_max=${REFERENCE_MAX_TESTS:-${MAX_TESTS:-}}; r_wrapper=${WRAPPER:-}; r_ref=""; r_ignore=""
 ref_ok=1
 
 echo "::group::reference: every setting at its default"

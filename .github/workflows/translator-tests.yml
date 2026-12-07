@@ -309,6 +309,9 @@ jobs:
           PAGES: 16k
           PART: ${{ matrix.part }}/${{ needs.build.outputs.sixteen_k_parts }}
           PROCESS_TIMEOUT: '1500'
+          # The reference's large suites in slices over the four cores (the
+          # lines' own processes stay at 1,500 tests, as before).
+          REFERENCE_MAX_TESTS: '4000'
         run: |
           mkdir -p out
           RESULTS=$PWD/out/results-$GROUP.tsv FAILURES=$PWD/out/failures-$GROUP.tsv LOGS=$PWD/logs \
