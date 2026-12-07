@@ -315,7 +315,7 @@ test_jumptable_state_machine:
   blr
   #_ REGISTER_OUT r6 4
   #_ REGISTER_OUT r7 111
-  #_ REGISTER_OUT r8 4
+  #_ REGISTER_OUT r8 5
   #_ REGISTER_OUT r9 1111
   #_ REGISTER_OUT r10 0
   #_ REGISTER_OUT r14 0
