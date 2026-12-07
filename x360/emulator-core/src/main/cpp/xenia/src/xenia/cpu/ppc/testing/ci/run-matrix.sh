@@ -56,9 +56,19 @@ if [ -n "${PART:-}" ]; then
 fi
 ls "$bins"/*.bin | xargs -n1 basename | sed 's/\.bin$//' | sort > "$work/suites"
 if [ "$part_n" -gt 1 ]; then
-  while read -r s; do
-    echo "$(grep -c ' t test_' "$bins/$s.map") $s"
-  done < "$work/suites" | sort -k1,1rn -k2,2 | awk -v n="$part_n" -v k="$part_k" '
+  # Each suite's weight: its tests that run, upstream's skip list left out
+  # (a sixth of the tests; counting them left one part half as busy again
+  # as another). Every suite is dealt, with no test to run or none at all.
+  grep -h -v '^#' "$here/../skip.txt" | grep . > "$work/skipnames"
+  sed "s|.*|$bins/&.map|" "$work/suites" | xargs awk '
+    FNR == NR { skip[$1] = 1; next }
+    $2 == "t" && $3 ~ /^test_/ {
+      f = FILENAME; sub(/.*\//, "", f); sub(/\.map$/, "", f)
+      if (!(substr($3, 6) in skip)) c[f]++
+    }
+    END { for (f in c) print f, c[f] }' "$work/skipnames" > "$work/weights"
+  awk 'FNR == NR { w[$1] = $2; next } { print (($1 in w) ? w[$1] : 0), $1 }' \
+    "$work/weights" "$work/suites" | sort -k1,1rn -k2,2 | awk -v n="$part_n" -v k="$part_k" '
     { b = 0; for (i = 1; i < n; i++) if (load[i] < load[b]) b = i
       load[b] += $1; if (b == k) { print $2; tests += $1 } }
     END { print tests > "/dev/stderr" }' > "$work/part" 2> "$work/part.tests"

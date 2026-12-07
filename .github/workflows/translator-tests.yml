@@ -9,9 +9,9 @@
 #   - one job builds the runner (cross-compiled, as before) and assembles the
 #     tests, once, for every other job;
 #   - the lines without "#16k" run natively on ARM64 runners, the suites
-#     dealt to 4 parts;
+#     dealt to 2 parts by the number of tests that run;
 #   - the lines with "#16k" need 16 KiB pages, which only qemu gives, and run
-#     under qemu on x86 as before, the suites dealt to 6 parts;
+#     under qemu on x86 as before, the suites dealt to 8 parts;
 #   - each job runs the reference on its own part first, in the same place
 #     (native or qemu) as its lines, and runs no line when it fails;
 #   - the last job checks that the parts between them ran every line of the
@@ -108,7 +108,9 @@ jobs:
     steps:
       # Where the 4 KiB lines run, and how many parts each group is dealt to.
       # More parts: less time per job, but each job also runs the reference
-      # on its part and costs a runner's start-up.
+      # on its part and costs a runner's start-up. Natively a part of the 73
+      # lines took 2 to 4 minutes of tests in 4 parts; under qemu the 16 KiB
+      # lines are the longest wait, so they get the runners.
       - name: Plan
         id: plan
         env:
@@ -120,11 +122,11 @@ jobs:
             { echo "four_k_runner=ubuntu-24.04"; echo "four_k_env=qemu"
               echo "four_k_wrapper=qemu-aarch64 -L /usr/aarch64-linux-gnu"; } >> "$GITHUB_OUTPUT"
           else
-            n=4
+            n=2
             { echo "four_k_runner=ubuntu-24.04-arm"; echo "four_k_env=native"
               echo "four_k_wrapper="; } >> "$GITHUB_OUTPUT"
           fi
-          q=6
+          q=8
           { echo "four_k_parts=$n"; echo "four_k_list=$(list $n)"
             echo "sixteen_k_parts=$q"; echo "sixteen_k_list=$(list $q)"; } >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
@@ -360,8 +362,8 @@ jobs:
         run: |
           status=0
           python3 $CI_DIR/summary.py all $CI_DIR/matrix.txt results \
-            --group "${{ needs.build.outputs.four_k_env || 'native' }}:4k:${{ needs.build.outputs.four_k_parts || 4 }}" \
-            --group "qemu:16k:${{ needs.build.outputs.sixteen_k_parts || 6 }}" \
+            --group "${{ needs.build.outputs.four_k_env || 'native' }}:4k:${{ needs.build.outputs.four_k_parts || 2 }}" \
+            --group "qemu:16k:${{ needs.build.outputs.sixteen_k_parts || 8 }}" \
             --out combined.tsv > summary.md || status=$?
           cat summary.md >> "$GITHUB_STEP_SUMMARY"
           cat summary.md
