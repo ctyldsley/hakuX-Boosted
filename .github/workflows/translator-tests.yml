@@ -17,7 +17,8 @@
 #   - the last job checks that the parts between them ran every line of the
 #     matrix on every suite, and lists what failed.
 # Run it by hand with "qemu everywhere" to run the 4 KiB lines under qemu too,
-# as the single job did (for a crash that may be qemu's own).
+# as the single job did, in 10 parts of about 40 minutes (for a crash that
+# may be qemu's own).
 name: hakuX-Boosted translator tests
 
 on:
@@ -74,7 +75,7 @@ on:
   workflow_dispatch:
     inputs:
       qemu_everywhere:
-        description: Run the 4 KiB lines under qemu on x86 too, as the single job did (slower)
+        description: Run the 4 KiB lines under qemu on x86 too, as the single job did (about 40 minutes)
         type: boolean
         default: false
 
@@ -82,9 +83,10 @@ permissions:
   contents: read
 
 # A newer push replaces a run that is still going. A push the paths above
-# leave out starts no run, so it no longer stops one.
+# leave out starts no run, so it no longer stops one. A run by hand and a
+# push's run do not replace each other.
 concurrency:
-  group: translator-tests-${{ github.ref }}
+  group: translator-tests-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -103,6 +105,9 @@ jobs:
       four_k_wrapper: ${{ steps.plan.outputs.four_k_wrapper }}
       four_k_parts: ${{ steps.plan.outputs.four_k_parts }}
       four_k_list: ${{ steps.plan.outputs.four_k_list }}
+      four_k_max_tests: ${{ steps.plan.outputs.four_k_max_tests }}
+      four_k_step_minutes: ${{ steps.plan.outputs.four_k_step_minutes }}
+      four_k_job_minutes: ${{ steps.plan.outputs.four_k_job_minutes }}
       sixteen_k_parts: ${{ steps.plan.outputs.sixteen_k_parts }}
       sixteen_k_list: ${{ steps.plan.outputs.sixteen_k_list }}
     steps:
@@ -118,13 +123,22 @@ jobs:
         run: |
           list() { seq -s, 0 $(($1 - 1)) | sed 's/.*/[&]/'; }
           if [ "$QEMU_EVERYWHERE" = true ]; then
+            # Under qemu every line's processes cost seconds each to start in
+            # every part (about 20 minutes a part in all), and a suite of
+            # 15,600 tests run whole is one process of over four minutes on
+            # one core, in each of the 16 runs over every suite: about 40
+            # minutes a part with the large suites sliced at 4,000 tests,
+            # over 70 without (run 47920168428 ran out of time).
             n=10
             { echo "four_k_runner=ubuntu-24.04"; echo "four_k_env=qemu"
-              echo "four_k_wrapper=qemu-aarch64 -L /usr/aarch64-linux-gnu"; } >> "$GITHUB_OUTPUT"
+              echo "four_k_wrapper=qemu-aarch64 -L /usr/aarch64-linux-gnu"
+              echo "four_k_max_tests=4000"; echo "four_k_step_minutes=60"
+              echo "four_k_job_minutes=75"; } >> "$GITHUB_OUTPUT"
           else
             n=2
             { echo "four_k_runner=ubuntu-24.04-arm"; echo "four_k_env=native"
-              echo "four_k_wrapper="; } >> "$GITHUB_OUTPUT"
+              echo "four_k_wrapper="; echo "four_k_max_tests="
+              echo "four_k_step_minutes=35"; echo "four_k_job_minutes=45"; } >> "$GITHUB_OUTPUT"
           fi
           q=8
           { echo "four_k_parts=$n"; echo "four_k_list=$(list $n)"
@@ -199,7 +213,7 @@ jobs:
     name: Translator tests, 4 KiB lines, ${{ needs.build.outputs.four_k_env }}, part ${{ matrix.part }} of ${{ needs.build.outputs.four_k_parts }}
     needs: build
     runs-on: ${{ needs.build.outputs.four_k_runner }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ fromJSON(needs.build.outputs.four_k_job_minutes) }}
     strategy:
       fail-fast: false
       matrix:
@@ -231,9 +245,10 @@ jobs:
           uname -m; nproc
 
       - name: Run the tests with each translator setting
-        timeout-minutes: 35
+        timeout-minutes: ${{ fromJSON(needs.build.outputs.four_k_step_minutes) }}
         env:
           WRAPPER: ${{ needs.build.outputs.four_k_wrapper }}
+          MAX_TESTS: ${{ needs.build.outputs.four_k_max_tests }}
           PAGES: 4k
           PART: ${{ matrix.part }}/${{ needs.build.outputs.four_k_parts }}
           PROCESS_TIMEOUT: ${{ needs.build.outputs.four_k_env == 'qemu' && '1500' || '600' }}
