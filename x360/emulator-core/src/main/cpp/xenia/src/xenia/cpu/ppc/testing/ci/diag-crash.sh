@@ -6,6 +6,9 @@
 # writes for each crash and prints where it stopped.
 #
 #   diag-crash.sh <runner> <bins> "<extra flags>" <budget minutes> <out dir>
+#
+# WRAPPER as for run-tests.sh (empty: natively, where the lines needing 16 KiB
+# pages are left out); GDB and GDB_SYSROOT for reading the cores.
 set -uo pipefail
 runner=$(realpath "$1")
 bins=$(realpath "$2")
@@ -34,6 +37,8 @@ while [ "$(date +%s)" -lt "$end" ]; do
     maxt=""
     flags=${flags%%#ignore=*}
     case "$flags" in *'#16k'*)
+      # 16 KiB pages need qemu: not run natively.
+      case "$wrapper" in qemu-aarch64*) ;; *) continue ;; esac
       flags=${flags%%#16k*}
       wrapper="qemu-aarch64 -p 16384 ${wrapper#qemu-aarch64}"
       maxt=1500 ;;
@@ -65,8 +70,8 @@ echo "SUMMARY extra=[$extra]: $runs line runs, $crashes crashed shards, $iter pa
 for c in "$out"/cores/*; do
   [ -f "$c" ] || continue
   echo "=================== core $c ($(du -h "$c" | cut -f1))"
-  gdb-multiarch -batch -q -nx \
-    -ex "set sysroot /usr/aarch64-linux-gnu" \
+  ${GDB:-gdb-multiarch} -batch -q -nx \
+    -ex "set sysroot ${GDB_SYSROOT:-/usr/aarch64-linux-gnu}" \
     -ex "info registers pc sp lr x0 x1 x2 x3 x16 x17 x19 x20 x21 x29 x30" \
     -ex "x/32i \$pc-64" \
     -ex "thread apply all bt 25" \
