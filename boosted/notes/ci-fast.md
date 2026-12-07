@@ -100,8 +100,14 @@ of its processes had, and the state difference (`state.diff`, "<" this run,
 
 **By hand: qemu everywhere.** Run the workflow by hand with "qemu
 everywhere" ticked and the 4 KiB lines run under qemu on x86 too, in 10
-parts, with their processes made as the single job made them (no slicing).
-For a crash that may be qemu's own (see "Signal 11").
+parts of about 40 minutes each, for a crash that may be qemu's own (see
+"Signal 11"). Their processes are packed and sliced at 4,000 tests and the
+test step may take 60 minutes: under qemu every line's processes take
+seconds each to start in every part (about 20 minutes a part in all), and
+a 15,600-test suite run whole is one process of over four minutes, in each
+of the 16 runs over every suite, which took the first such run
+(47920168428) past its 35 minutes in 9 parts of 10. A run by hand and a
+push's run on the same branch do not cancel each other.
 
 ### The scripts
 
@@ -181,14 +187,23 @@ Under qemu in the same runs (the reference at 4 KiB pages and the 11
 16 KiB lines, 8 or 6 parts each) nothing died either, but those are not the
 lines that crashed.
 
-A run by hand with "qemu everywhere" (47920168428), the 4 KiB lines under
-qemu in 10 parts, was going when this was written; its result follows in
-the next version of this note.
+**Under qemu in parts, none of it showed either, so far.** The first run by
+hand with "qemu everywhere" (47920168428) ran the 4 KiB lines under qemu in
+10 parts with the single job's process shapes (no slicing). Nine parts ran
+out of time (see "By hand: qemu everywhere"), but 519 runs of a line on a
+part's suites had finished by then (every one of the 73 lines in at least
+one part, 48 of them in 9 or 10), with no process dying and no state
+differing.
 
-For translator-lean: this points at qemu, or at timing that its slower,
-emulated execution exposes, rather than at the code the translator emits for
-these tests, but it is not proof: the native runs also packed the processes
-differently (point 3 above).
+A second run by hand, with the slices and the longer limits (47930015857),
+was still going when this was written; its result is not recorded here.
+
+For translator-lean: the crashes have not shown natively, and under qemu
+they have shown only in the single job. That points at qemu, or at timing
+its slower emulation exposes, more than at the code the translator emits
+for these tests; but it is not proof, and the packing of tests into
+processes may matter: in the single job a line's suites went to four
+processes, a quarter of them each; in parts a process holds fewer.
 
 ## Paths filter
 
@@ -223,6 +238,9 @@ Things to know:
   by hand to be sure.
 - A push the filter leaves out starts no run, so it no longer cancels a run
   that is going (the old job was cancelled by every push, notes included).
+  Checked: the push of `b7f68cf`, the first version of this note alone,
+  started the app build and the difftest (which have no such filter) but
+  no translator-test run, and the run by hand that was going went on.
 - Not left out, though they never reach the runner: `native/`, `hw/`,
   `mods/`, `tests/`, `external/fex`, xenia's `hid/` and `vfs/`, and xenia's
   `apu/` and `kernel/` (one header each is in the runner). Each could be
@@ -288,7 +306,8 @@ are the wait now, have no such overlap.
 ## Tuning
 
 The number of parts is set in the build job's "Plan" step (`n=2` native
-parts, `q=8` qemu parts, `n=10` for "qemu everywhere"). More parts cut each
+parts, `q=8` qemu parts; for "qemu everywhere" `n=10` with `MAX_TESTS` 4,000
+and 60 minutes for the tests). More parts cut each
 job's time, but each part also runs the reference on its suites and costs a
 runner's start-up (about a minute), and every job of a push shares the 20
 runners at a time. The summary job reads the numbers from the plan, so
