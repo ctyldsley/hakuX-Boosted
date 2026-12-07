@@ -1,0 +1,377 @@
+# hakuX-Boosted: the translator's tests. Upstream's PowerPC instruction tests
+# and the fork's sequence tests, translated by the ARM64 back end, once with
+# every translator setting at its default (the reference) and once for each
+# line of cpu/ppc/testing/ci/matrix.txt; each line's tests must pass and must
+# leave every test in the state the reference left it in.
+#
+# Until December 2026 this was one job of boosted.yml under qemu on x86 (about
+# 2 h 45 min to 4 h). Now (boosted/notes/ci-fast.md):
+#   - one job builds the runner (cross-compiled, as before) and assembles the
+#     tests, once, for every other job;
+#   - the lines without "#16k" run natively on ARM64 runners, the suites
+#     dealt to 4 parts;
+#   - the lines with "#16k" need 16 KiB pages, which only qemu gives, and run
+#     under qemu on x86 as before, the suites dealt to 6 parts;
+#   - each job runs the reference on its own part first, in the same place
+#     (native or qemu) as its lines, and runs no line when it fails;
+#   - the last job checks that the parts between them ran every line of the
+#     matrix on every suite, and lists what failed.
+# Run it by hand with "qemu everywhere" to run the 4 KiB lines under qemu too,
+# as the single job did (for a crash that may be qemu's own).
+name: hakuX-Boosted translator tests
+
+on:
+  push:
+    branches:
+      - 'claude/**'
+      - 'boosted/**'
+    # A commit that touches only notes, docs, GPU, UI or app code does not
+    # run the tests. Later patterns win over earlier ones, so the last lines
+    # bring back what the test runner is built from whatever else matched.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!boosted/notes/**'
+      - '!boosted/docs/**'
+      - '!x360/docs/**'
+      - '!boosted/drivers/**'
+      - '!x360/emulator-core/src/main/cpp/xenia/src/xenia/gpu/**'
+      - '!x360/emulator-core/src/main/cpp/xenia/src/xenia/ui/**'
+      - '!x360/emulator-core/src/main/cpp/xenia/src/xenia/app/**'
+      - '!android/**'
+      - '!x360/app/**'
+      - '!x360/emulator-core/src/main/java/**'
+      - '!x360/emulator-core/src/main/res/**'
+      - '!x360/emulator-core/src/main/assets/**'
+      - '!x360/emulator-core/src/main/AndroidManifest.xml'
+      - '!x360/emulator-core/src/main/cpp/*'
+      - 'x360/emulator-core/src/main/cpp/aarch64_disasm.*'
+      - 'x360/emulator-core/src/main/cpp/xenia/src/xenia/ui/*.h'
+      - 'x360/emulator-core/src/main/cpp/xenia/src/xenia/cpu/**'
+      - '.github/workflows/translator-tests.yml'
+  pull_request:
+    paths:
+      - '**'
+      - '!**.md'
+      - '!boosted/notes/**'
+      - '!boosted/docs/**'
+      - '!x360/docs/**'
+      - '!boosted/drivers/**'
+      - '!x360/emulator-core/src/main/cpp/xenia/src/xenia/gpu/**'
+      - '!x360/emulator-core/src/main/cpp/xenia/src/xenia/ui/**'
+      - '!x360/emulator-core/src/main/cpp/xenia/src/xenia/app/**'
+      - '!android/**'
+      - '!x360/app/**'
+      - '!x360/emulator-core/src/main/java/**'
+      - '!x360/emulator-core/src/main/res/**'
+      - '!x360/emulator-core/src/main/assets/**'
+      - '!x360/emulator-core/src/main/AndroidManifest.xml'
+      - '!x360/emulator-core/src/main/cpp/*'
+      - 'x360/emulator-core/src/main/cpp/aarch64_disasm.*'
+      - 'x360/emulator-core/src/main/cpp/xenia/src/xenia/ui/*.h'
+      - 'x360/emulator-core/src/main/cpp/xenia/src/xenia/cpu/**'
+      - '.github/workflows/translator-tests.yml'
+  workflow_dispatch:
+    inputs:
+      qemu_everywhere:
+        description: Run the 4 KiB lines under qemu on x86 too, as the single job did (slower)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# A newer push replaces a run that is still going. A push the paths above
+# leave out starts no run, so it no longer stops one.
+concurrency:
+  group: translator-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  XE: x360/emulator-core/src/main/cpp/xenia
+  CI_DIR: x360/emulator-core/src/main/cpp/xenia/src/xenia/cpu/ppc/testing/ci
+  CCACHE_COMPILERCHECK: content
+
+jobs:
+  build:
+    name: Translator tests, build (runner and tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      four_k_runner: ${{ steps.plan.outputs.four_k_runner }}
+      four_k_env: ${{ steps.plan.outputs.four_k_env }}
+      four_k_wrapper: ${{ steps.plan.outputs.four_k_wrapper }}
+      four_k_parts: ${{ steps.plan.outputs.four_k_parts }}
+      four_k_list: ${{ steps.plan.outputs.four_k_list }}
+      sixteen_k_parts: ${{ steps.plan.outputs.sixteen_k_parts }}
+      sixteen_k_list: ${{ steps.plan.outputs.sixteen_k_list }}
+    steps:
+      # Where the 4 KiB lines run, and how many parts each group is dealt to.
+      # More parts: less time per job, but each job also runs the reference
+      # on its part and costs a runner's start-up.
+      - name: Plan
+        id: plan
+        env:
+          QEMU_EVERYWHERE: ${{ github.event_name == 'workflow_dispatch' && inputs.qemu_everywhere }}
+        run: |
+          list() { seq -s, 0 $(($1 - 1)) | sed 's/.*/[&]/'; }
+          if [ "$QEMU_EVERYWHERE" = true ]; then
+            n=10
+            { echo "four_k_runner=ubuntu-24.04"; echo "four_k_env=qemu"
+              echo "four_k_wrapper=qemu-aarch64 -L /usr/aarch64-linux-gnu"; } >> "$GITHUB_OUTPUT"
+          else
+            n=4
+            { echo "four_k_runner=ubuntu-24.04-arm"; echo "four_k_env=native"
+              echo "four_k_wrapper="; } >> "$GITHUB_OUTPUT"
+          fi
+          q=6
+          { echo "four_k_parts=$n"; echo "four_k_list=$(list $n)"
+            echo "sixteen_k_parts=$q"; echo "sixteen_k_list=$(list $q)"; } >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: The submodules the CPU sources need
+        run: |
+          tp=$XE/third_party
+          git submodule update --init --depth 1 -- $tp/xbyak_aarch64 $tp/fmt \
+            $tp/capstone $tp/cxxopts $tp/date $tp/tomlplusplus $tp/utfcpp \
+            $tp/xxhash $tp/disruptorplus $tp/boost_context/context
+
+      - name: Tools
+        run: |
+          boosted/tools/ci-apt.sh ninja-build ccache clang \
+            g++-aarch64-linux-gnu texinfo flex bison
+          clang --version | head -1
+
+      # The PowerPC assembler for the test sources: binutils 2.24 with
+      # xenia's VMX128 patch. Built once and kept.
+      - uses: actions/cache@v4
+        id: binutils
+        with:
+          path: ~/ppc-binutils
+          key: ppc-binutils-2.24-vmx128-${{ hashFiles('x360/emulator-core/src/main/cpp/xenia/third_party/binutils/binutils-2.24-vmx128.patch', 'x360/emulator-core/src/main/cpp/xenia/src/xenia/cpu/ppc/testing/ci/build-binutils.sh') }}
+
+      - name: Build the PowerPC assembler
+        if: steps.binutils.outputs.cache-hit != 'true'
+        run: $CI_DIR/build-binutils.sh ~/ppc-binutils
+
+      # Two seconds' work; done here once, so that every job runs the same
+      # test binaries.
+      - name: Assemble the tests
+        run: $CI_DIR/gen-tests.sh ~/ppc-binutils/bin "$RUNNER_TEMP/pack/bin"
+
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ppc-tests-aarch64-cross
+          max-size: 1G
+
+      # Cross-compiled on x86 as before; the native and the qemu jobs run
+      # this one binary.
+      - name: Build the test runner (ARM64, cross-compiled)
+        run: |
+          cmake -S $CI_DIR -B "$RUNNER_TEMP/ppc-tests" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE=$PWD/$CI_DIR/aarch64-cross.cmake \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          ninja -C "$RUNNER_TEMP/ppc-tests"
+
+      # One tar file: an artifact does not keep the runner's executable bit.
+      - name: Pack the runner and the tests
+        run: |
+          cp "$RUNNER_TEMP/ppc-tests/xenia-cpu-ppc-tests" "$RUNNER_TEMP/pack/"
+          tar -C "$RUNNER_TEMP/pack" -czf "$RUNNER_TEMP/ppc-tests.tar.gz" .
+          ls -l "$RUNNER_TEMP/ppc-tests.tar.gz"; ls "$RUNNER_TEMP/pack/bin" | wc -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ppc-tests-build
+          path: ${{ runner.temp }}/ppc-tests.tar.gz
+          retention-days: 3
+          compression-level: 0
+          overwrite: true
+
+  # The lines without "#16k": natively on ARM64 (or under qemu, by hand).
+  lines-4k:
+    name: Translator tests, 4 KiB lines, ${{ needs.build.outputs.four_k_env }}, part ${{ matrix.part }} of ${{ needs.build.outputs.four_k_parts }}
+    needs: build
+    runs-on: ${{ needs.build.outputs.four_k_runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.build.outputs.four_k_list) }}
+    env:
+      GROUP: ${{ needs.build.outputs.four_k_env }}-4k-${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            x360/emulator-core/src/main/cpp/xenia/src/xenia/cpu/ppc/testing
+            boosted/tools
+
+      - name: qemu
+        if: needs.build.outputs.four_k_env == 'qemu'
+        run: |
+          boosted/tools/ci-apt.sh qemu-user libc6-arm64-cross libstdc++6-arm64-cross libgcc-s1-arm64-cross
+          qemu-aarch64 --version | head -1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ppc-tests-build
+          path: ${{ runner.temp }}
+
+      - name: Unpack
+        run: |
+          mkdir -p "$RUNNER_TEMP/t" && tar -C "$RUNNER_TEMP/t" -xzf "$RUNNER_TEMP/ppc-tests.tar.gz"
+          uname -m; nproc
+
+      - name: Run the tests with each translator setting
+        timeout-minutes: 35
+        env:
+          WRAPPER: ${{ needs.build.outputs.four_k_wrapper }}
+          PAGES: 4k
+          PART: ${{ matrix.part }}/${{ needs.build.outputs.four_k_parts }}
+          PROCESS_TIMEOUT: ${{ needs.build.outputs.four_k_env == 'qemu' && '1500' || '600' }}
+        run: |
+          mkdir -p out
+          RESULTS=$PWD/out/results-$GROUP.tsv FAILURES=$PWD/out/failures-$GROUP.tsv LOGS=$PWD/logs \
+            $CI_DIR/run-matrix.sh "$RUNNER_TEMP/t/xenia-cpu-ppc-tests" "$RUNNER_TEMP/t/bin"
+
+      - name: Summary
+        if: always()
+        run: |
+          python3 $CI_DIR/summary.py job out/results-$GROUP.tsv out/failures-$GROUP.tsv \
+            --title "4 KiB lines, ${{ needs.build.outputs.four_k_env }}, part ${{ matrix.part }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-4k-${{ matrix.part }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+          overwrite: true
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: logs-4k-${{ matrix.part }}
+          path: logs/
+          retention-days: 14
+          if-no-files-found: ignore
+          overwrite: true
+
+  # The lines with "#16k": under qemu with 16 KiB pages, the phone's page
+  # size, which an ARM64 runner (4 KiB pages) cannot give.
+  lines-16k:
+    name: Translator tests, 16 KiB lines, qemu, part ${{ matrix.part }} of ${{ needs.build.outputs.sixteen_k_parts }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.build.outputs.sixteen_k_list) }}
+    env:
+      GROUP: qemu-16k-${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            x360/emulator-core/src/main/cpp/xenia/src/xenia/cpu/ppc/testing
+            boosted/tools
+
+      - name: qemu
+        run: |
+          boosted/tools/ci-apt.sh qemu-user libc6-arm64-cross libstdc++6-arm64-cross libgcc-s1-arm64-cross
+          qemu-aarch64 --version | head -1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ppc-tests-build
+          path: ${{ runner.temp }}
+
+      - name: Unpack
+        run: |
+          mkdir -p "$RUNNER_TEMP/t" && tar -C "$RUNNER_TEMP/t" -xzf "$RUNNER_TEMP/ppc-tests.tar.gz"
+          uname -m; nproc
+
+      - name: Run the tests with each translator setting
+        timeout-minutes: 35
+        env:
+          WRAPPER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+          PAGES: 16k
+          PART: ${{ matrix.part }}/${{ needs.build.outputs.sixteen_k_parts }}
+          PROCESS_TIMEOUT: '1500'
+        run: |
+          mkdir -p out
+          RESULTS=$PWD/out/results-$GROUP.tsv FAILURES=$PWD/out/failures-$GROUP.tsv LOGS=$PWD/logs \
+            $CI_DIR/run-matrix.sh "$RUNNER_TEMP/t/xenia-cpu-ppc-tests" "$RUNNER_TEMP/t/bin"
+
+      - name: Summary
+        if: always()
+        run: |
+          python3 $CI_DIR/summary.py job out/results-$GROUP.tsv out/failures-$GROUP.tsv \
+            --title "16 KiB lines, qemu, part ${{ matrix.part }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-16k-${{ matrix.part }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+          overwrite: true
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: logs-16k-${{ matrix.part }}
+          path: logs/
+          retention-days: 14
+          if-no-files-found: ignore
+          overwrite: true
+
+  # Every part's results together: one row per line of the matrix, and red
+  # unless every line ran on every part and passed.
+  summary:
+    name: Translator tests (every part together)
+    needs: [build, lines-4k, lines-16k]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            x360/emulator-core/src/main/cpp/xenia/src/xenia/cpu/ppc/testing/ci
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: results
+
+      - name: Coverage and results
+        run: |
+          status=0
+          python3 $CI_DIR/summary.py all $CI_DIR/matrix.txt results \
+            --group "${{ needs.build.outputs.four_k_env || 'native' }}:4k:${{ needs.build.outputs.four_k_parts || 4 }}" \
+            --group "qemu:16k:${{ needs.build.outputs.sixteen_k_parts || 6 }}" \
+            --out combined.tsv > summary.md || status=$?
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          cat summary.md
+          exit $status
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: translator-tests-combined
+          path: combined.tsv
+          retention-days: 14
+          if-no-files-found: ignore
+          overwrite: true

@@ -27,6 +27,17 @@
 #   STATE_IGNORE  a field of the state lines to leave out of that comparison
 #              ("flags": the run changes condition register bits that the
 #              ABI leaves undefined at a return; "abiflags" is still compared)
+#   KEEP_LOGS  a directory to copy every process's output and log into (and
+#              the state difference, when there is one)
+#   PROCESS_TIMEOUT  seconds one test process may take before it is killed
+#              (it then counts as a process that did not finish); default none
+#   RESULT_OUT  a file to write the counts to, one line: tests run, passed,
+#              failed, self-check mismatches, states compared, states that
+#              differ, processes that did not finish
+#   FAILED_OUT  a file to write what failed to, one line each, tab separated:
+#              kind (failed, state, unfinished, selfcheck), test or process,
+#              detail
+#   STATE_DIFF_OUT  a file to write the whole state difference to
 #
 # Exit status 0 only if every shard ran to its end and no test failed.
 set -uo pipefail
@@ -94,6 +105,9 @@ if echo " $* " | grep -q -F -- " --eliminate_dead_context_stores=3 "; then
     | sort -u >> "$work/skip"
 fi
 
+limit=()
+if [ -n "${PROCESS_TIMEOUT:-}" ]; then limit=(timeout -k 10 "$PROCESS_TIMEOUT"); fi
+
 pids=()
 for shard in "$work"/shard.*; do
   slice=${shard##*.s}
@@ -107,7 +121,7 @@ for shard in "$work"/shard.*; do
     # runs, so a rare one can still get through. Nothing else is retried.
     for attempt in 1 2 3; do
       # shellcheck disable=SC2086
-      ${WRAPPER:-} "$runner" --test_path="$tests" --test_bin_path="$bins" \
+      "${limit[@]}" ${WRAPPER:-} "$runner" --test_path="$tests" --test_bin_path="$bins" \
         --test_skip_file="$work/skip" --log_file="$shard.xe.log" \
         --test_state_dump="$shard.state" --test_slice="$slice" "$@" \
         $(cat "$shard") > "$shard.out" 2>&1
@@ -126,7 +140,8 @@ for shard in "$work"/shard.*; do
 done
 wait "${pids[@]}" 2>/dev/null || true
 
-total=0; passed=0; failed=0; bad=0
+total=0; passed=0; failed=0; bad=0; unfinished=0
+: > "$work/failed"
 for shard in "$work"/shard.*; do
   case $shard in *.out|*.status|*.log|*.state) continue ;; esac
   status=$(cat "$shard.status" 2>/dev/null || echo 255)
@@ -139,11 +154,24 @@ for shard in "$work"/shard.*; do
     echo "::error::a shard did not finish (exit status $status); its last lines:"
     tail -25 "$shard.out"
     bad=1
+    unfinished=$((unfinished + 1))
+    # the suite it was in: the runner prints "[i/n] <suite> (k tests)" as it
+    # starts each one
+    last=$(grep -E '^\[[0-9]+/[0-9]+\] ' "$shard.out" | tail -1 | cut -d' ' -f2)
+    case $status in 124|137) why="killed after ${PROCESS_TIMEOUT:-?} s" ;; *) why="exit status $status" ;; esac
+    printf 'unfinished\t%s\t%s; in suite %s; slice %s; suites %s\n' "$(basename "$shard")" "$why" \
+      "${last:-none started}" "${shard##*.s}" "$(paste -sd, "$shard")" >> "$work/failed"
     continue
   fi
   total=$((total + t)); passed=$((passed + p)); failed=$((failed + f))
   if [ "$f" != "0" ] || [ "$status" != "0" ]; then
     grep -E -B4 'FAILED|assert failed|mismatch|PinVerify|Verify:' "$shard.out" | head -120
+  fi
+  sed -n -E 's/^  \[([^]]+)\] (FAILED SETUP|FAILED|CRASHED.*)$/failed\t\1\t\2/p' "$shard.out" >> "$work/failed"
+  # finished and printed its totals, then exited with an error: not counted as
+  # a failure here (it never was), only written down
+  if [ "$status" != "0" ] && [ "$f" = "0" ]; then
+    printf 'exit\t%s\texit status %s after its totals\n' "$(basename "$shard")" "$status" >> "$work/failed"
   fi
 done
 # Lines the translator's self-check modes print when they find a difference.
@@ -155,9 +183,17 @@ checks=$(cat "$work"/shard.*.out "$work"/shard.*.xe.log 2>/dev/null \
 for n in $(sed -n 's/^Self-check mismatches: //p' "$work"/shard.*.out); do
   checks=$((checks + n))
 done
-if [ -n "${KEEP_LOGS:-}" ]; then mkdir -p "$KEEP_LOGS"; cp "$work"/shard.*.out "$work"/shard.*.xe.log "$KEEP_LOGS"/ 2>/dev/null; fi
+if [ "$checks" != 0 ]; then printf 'selfcheck\t-\t%s self-check mismatches\n' "$checks" >> "$work/failed"; fi
+if [ -n "${KEEP_LOGS:-}" ]; then
+  mkdir -p "$KEEP_LOGS"
+  # the outputs, the logs, and the lists of suites each process was given
+  cp "$work"/shard.*.out "$work"/shard.*.xe.log "$KEEP_LOGS"/ 2>/dev/null
+  for list in "$work"/shard.*; do
+    case $list in *.out|*.status|*.log|*.state) ;; *) cp "$list" "$KEEP_LOGS/$(basename "$list").suites" ;; esac
+  done
+fi
 # Every test's final state, against the reference run's.
-state_diff=0
+state_diff=0; compared=0
 cat "$work"/shard.*.state 2>/dev/null | sort > "$work/state"
 if [ -n "${STATE_OUT:-}" ]; then cp "$work/state" "$STATE_OUT"; fi
 if [ -n "${STATE_REF:-}" ]; then
@@ -173,12 +209,22 @@ if [ -n "${STATE_REF:-}" ]; then
   }
   join "$work/common" "$work/state" | strip > "$work/a"
   join "$work/common" "$STATE_REF" | strip > "$work/b"
+  compared=$(wc -l < "$work/common")
   if ! cmp -s "$work/a" "$work/b"; then
     state_diff=$(diff "$work/a" "$work/b" | grep -c '^<' || true)
     echo "::error::$state_diff tests left a different state than the reference run; the first:"
     diff "$work/a" "$work/b" | head -20
+    # "<" this run, ">" the reference
+    diff "$work/a" "$work/b" > "$work/state.diff"
+    sed -n -E 's/^< ([^ ]+) .*/state\t\1\tleft a different state than the reference/p' "$work/state.diff" >> "$work/failed"
+    if [ -n "${STATE_DIFF_OUT:-}" ]; then cp "$work/state.diff" "$STATE_DIFF_OUT"; fi
+    if [ -n "${KEEP_LOGS:-}" ]; then cp "$work/state.diff" "$KEEP_LOGS/state.diff"; fi
   fi
-  echo "${LABEL:-tests}: $(wc -l < "$work/common") states compared with the reference, $state_diff differ"
+  echo "${LABEL:-tests}: $compared states compared with the reference, $state_diff differ"
 fi
 echo "${LABEL:-tests}: $total run, $passed passed, $failed failed, $checks self-check mismatches [$*]"
+if [ -n "${RESULT_OUT:-}" ]; then
+  echo "$total $passed $failed $checks $compared $state_diff $unfinished" > "$RESULT_OUT"
+fi
+if [ -n "${FAILED_OUT:-}" ]; then cp "$work/failed" "$FAILED_OUT"; fi
 [ "$bad" = 0 ] && [ "$failed" = 0 ] && [ "$checks" = 0 ] && [ "$total" -gt 0 ] && [ "$state_diff" = 0 ]
