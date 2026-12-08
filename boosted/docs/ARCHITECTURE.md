@@ -264,6 +264,7 @@ XenDroid (`x360/`): search for `hakuX-Boosted:`. At the time of writing:
 | `xenia/cpu/backend/a64/a64_emitter.cc`, `.h`, `a64_seq_util.h` | `a64_v128_literal_pool`: `LoadV128Literal`, the function's 128-bit constants after its call literals; `LoadV128Const` takes them before building a constant in a general register |
 | `xenia/cpu/backend/a64/a64_seq_util.h`, `a64_seq_memory.cc`, `a64_emitter.cc` | `GuestAddress`, `ComputeGuestAddress`, `WithGuestPtr`: `[membase, wN, uxtw]` instead of `mov w0, wN` (`a64_fold_address_extend`); `GuestOrderedAccess`: the unaligned path in the tail code (`a64_ordered_access_out_of_line`) and a constant address's alignment known (`a64_ordered_access_constant_alignment`) |
 | `xenia/cpu/backend/a64/a64_seq_vector.cc` | `PERMUTE_V128`: a constant control's TBL indices worked out when translated (`a64_permute_constant_control`) |
+| `xenia/base/memory.h`, `memory.cc`, `memory_posix.cc`, `xenia/memory.cc`, `cpu/backend/code_cache_base.h`, `cpu/ppc/testing/ppc_testing_main.cc` | `UniqueFileMappingName` (the prefix, the process ID and a count) names the files behind guest memory and the code cache, which were named after the host tick count and shared by processes that read the same count; on POSIX `CreateFileMappingHandle` creates with `O_EXCL` (a name left by a dead process is replaced); the test runner checks at start that two mappings under one name do not share pages (`CheckFileMappingsArePrivate`) |
 
 ## Taking a newer hakuX
 
