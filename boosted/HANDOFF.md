@@ -92,6 +92,13 @@ they own.
 
 ## Right now
 
+**2026-12-08, late: the owner played Black Ops on the combined build with `play-best.toml` (play-lean + `a64_frame_chain`, `translate_ahead`, `vulkan_dynamic_constant_buffers`, none run in a game before). Gunfights dropped badly, some textures flashed blue/green, then it crashed.** Logs in `device-logs/run148/owner-best-play` (`xe.log`, `logcat-crash.txt`).
+  - **Crash:** SIGSEGV in `xe::cpu::backend::a64::ResolveFunction` (+1228) on the Server thread, called from the code cache, reading through a wild pointer (x0 = x9 = 0x006b73f0b8d44628). `a64_frame_chain` changes the frame records ResolveFunction walks, so it is the first suspect; not proven.
+  - **Blue/green textures:** first suspect `vulkan_dynamic_constant_buffers` (wrong constants read by shaders); not proven. It rendered the Black Ops menu correctly in the hands-off check.
+  - **Gunfight drops:** 789 real pipeline creations in the session, the slowest 946, 914 and 735 ms; first-run shader compiles in new areas are a likely part. `translate_ahead` not ruled out.
+  - The hands-off Black Ops check (`boC1-best`) only covered the intro and menu, so it could not catch any of this. Lesson: settings never run in a game go through a hands-off gameplay stretch (Gears fight) one at a time before the owner plays.
+  - play-lean.toml restored (223f8d4a read back), app closed. The owner is considering pausing the project.
+
 **2026-12-08, evening: the combined build (`claude/combined-1`, `9b2c827`, APK sha256 4a8a4f54) on the Y700. Translator changes +9 to 12% at the same clock; tiling hangs the Adreno 830.** Logs in `device-logs/run148/boC1-*` and `gC1-*`.
   - **Black Ops menu (41560855), cap off, 2.88 GHz: 57.5 fps against 51.3 on build 218 (19.95 against 17.82 fps per GHz, +12%).** With the cap on it held 60.0 (3.32 GHz). Every run reached the menu; 2 swapchains.
   - **Gears fight (bench save), tiling off, 2.88 GHz: 59.7 fps against 54.9 on build 218 (+9%), GPU 14.7 ms a frame, longest frame 41 ms, no frame over 100 ms.** It now sits at the fight's 60 fps ceiling, so the gain may be larger than this shows. Draws a frame differ between the two runs (2,352 against 4,760), so the GPU figures are not like for like.
@@ -1666,3 +1673,4 @@ Newest first. One or two lines each: what changed, what was verified.
 - 2026-12-01 (desktop session): `claude/present-thread`, the GPU command thread: global lock hoist removed, ZPD slot index, present thread, look-ahead mask. Verified: builds on Actions (run 204, `5936a8b`); on the Y700 the in-fight profile shows the lock wait, the ZPD scan and `queueBuffer` gone from the thread; no fps gain (the fight is GPU-bound). Not merged.
 - 2026-12-08 (local session): `claude/combined-1` (xplus-batch1 + ci-fast + translator-lean + gpu-tiled) green in CI (tests 48030601770, APK 48030601639); the shard crashes were tick-named shared-memory files colliding between test processes (`0762a50`, `0acc9aa`). Not on the tablet yet.
 - 2026-12-08 (local session, Y700): combined build on the device. BO menu +12% and Gears fight +9% at 2.88 GHz from the translator changes; tiled rendering hangs the Adreno 830 even with multisampled passes in sysmem.
+- 2026-12-08 (local session, Y700, late): owner played Black Ops with three untested settings on; slow gunfights, blue/green flashes, crash in ResolveFunction. play-lean restored.
