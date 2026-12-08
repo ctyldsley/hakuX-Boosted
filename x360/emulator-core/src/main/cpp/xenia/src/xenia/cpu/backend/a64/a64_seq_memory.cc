@@ -495,7 +495,7 @@ struct LOAD_I8 : Sequence<LOAD_I8, I<OPCODE_LOAD, I8Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     // hakuX-Boosted: a64_guest_memory_order = 2.
     const bool ordered = GuestAccessOrdered(e, i.src1);
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    auto addr = ComputeGuestAddress(e, i.src1);
     GuestLdrb(e, ordered, i.dest, addr);
     if (IsTracingData()) {
       addr = ComputeMemoryAddress(e, i.src1);
@@ -509,7 +509,7 @@ struct LOAD_I16 : Sequence<LOAD_I16, I<OPCODE_LOAD, I16Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     // hakuX-Boosted: a64_guest_memory_order = 2.
     const bool ordered = GuestAccessOrdered(e, i.src1);
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    auto addr = ComputeGuestAddress(e, i.src1);
     GuestLdrh(e, ordered, i.dest, addr);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       e.rev16(i.dest, i.dest);
@@ -567,7 +567,7 @@ struct LOAD_I32 : Sequence<LOAD_I32, I<OPCODE_LOAD, I32Op, I64Op>> {
       e.b(done);
       e.L(normal_access);
       {
-        auto addr = ComputeMemoryAddress(e, i.src1);
+        auto addr = ComputeGuestAddress(e, i.src1);
         GuestLdr(e, ordered, i.dest, addr);
         if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
           e.rev(i.dest, i.dest);
@@ -575,7 +575,7 @@ struct LOAD_I32 : Sequence<LOAD_I32, I<OPCODE_LOAD, I32Op, I64Op>> {
       }
       e.L(done);
     } else {
-      auto addr = ComputeMemoryAddress(e, i.src1);
+      auto addr = ComputeGuestAddress(e, i.src1);
       GuestLdr(e, ordered, i.dest, addr);
       if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
         e.rev(i.dest, i.dest);
@@ -593,7 +593,7 @@ struct LOAD_I64 : Sequence<LOAD_I64, I<OPCODE_LOAD, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     // hakuX-Boosted: a64_guest_memory_order = 2.
     const bool ordered = GuestAccessOrdered(e, i.src1);
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    auto addr = ComputeGuestAddress(e, i.src1);
     GuestLdr(e, ordered, i.dest, addr);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       e.rev(i.dest, i.dest);
@@ -610,7 +610,7 @@ struct LOAD_F32 : Sequence<LOAD_F32, I<OPCODE_LOAD, F32Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     // hakuX-Boosted: a64_guest_memory_order = 2.
     const bool ordered = GuestAccessOrdered(e, i.src1);
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    auto addr = ComputeGuestAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       GuestLdr(e, ordered, e.w0, addr);
       e.rev(e.w0, e.w0);
@@ -630,7 +630,7 @@ struct LOAD_F64 : Sequence<LOAD_F64, I<OPCODE_LOAD, F64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     // hakuX-Boosted: a64_guest_memory_order = 2.
     const bool ordered = GuestAccessOrdered(e, i.src1);
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    auto addr = ComputeGuestAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       GuestLdr(e, ordered, e.x0, addr);
       e.rev(e.x0, e.x0);
@@ -652,8 +652,10 @@ struct LOAD_V128 : Sequence<LOAD_V128, I<OPCODE_LOAD, V128Op, I64Op>> {
     // q register, so a plain ldr then dmb ishld: no later load or store is
     // performed before it, which is what LDAPR gives the other widths.
     const bool ordered = GuestAccessOrdered(e, i.src1);
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
+    // hakuX-Boosted (translator-lean): a64_fold_address_extend.
+    auto addr = ComputeGuestAddress(e, i.src1);
+    const QReg dest(i.dest.reg().getIdx());
+    WithGuestPtr(e, addr, [&](const auto& p) { e.ldr(dest, p); });
     if (ordered) {
       GuestOrderBarrier(e, Xbyak_aarch64::ISHLD);
     }
@@ -663,9 +665,9 @@ struct LOAD_V128 : Sequence<LOAD_V128, I<OPCODE_LOAD, V128Op, I64Op>> {
       e.rev32(VReg16B(idx), VReg16B(idx));
     }
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1);
-      e.add(e.x2, e.GetMembaseReg(), addr);
-      e.mov(e.w1, WReg(addr.getIdx()));
+      auto trace_addr = ComputeMemoryAddress(e, i.src1);
+      e.add(e.x2, e.GetMembaseReg(), trace_addr);
+      e.mov(e.w1, WReg(trace_addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadV128));
     }
   }
@@ -680,7 +682,7 @@ struct STORE_I8 : Sequence<STORE_I8, I<OPCODE_STORE, VoidOp, I64Op, I8Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     // hakuX-Boosted: a64_guest_memory_order = 2.
     const bool ordered = GuestAccessOrdered(e, i.src1);
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    auto addr = ComputeGuestAddress(e, i.src1);
     if (i.src2.is_constant) {
       e.mov(e.w17, static_cast<uint64_t>(i.src2.constant() & 0xFF));
       GuestStrb(e, ordered, e.w17, addr);
@@ -699,7 +701,7 @@ struct STORE_I16 : Sequence<STORE_I16, I<OPCODE_STORE, VoidOp, I64Op, I16Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     // hakuX-Boosted: a64_guest_memory_order = 2.
     const bool ordered = GuestAccessOrdered(e, i.src1);
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    auto addr = ComputeGuestAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src2.is_constant) {
         uint16_t val = xe::byte_swap(static_cast<uint16_t>(i.src2.constant()));
@@ -779,7 +781,7 @@ struct STORE_I32 : Sequence<STORE_I32, I<OPCODE_STORE, VoidOp, I64Op, I32Op>> {
       e.b(done);
       e.L(normal_access);
       {
-        auto addr = ComputeMemoryAddress(e, i.src1);
+        auto addr = ComputeGuestAddress(e, i.src1);
         if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
           if (i.src2.is_constant) {
             uint32_t val =
@@ -801,7 +803,7 @@ struct STORE_I32 : Sequence<STORE_I32, I<OPCODE_STORE, VoidOp, I64Op, I32Op>> {
       }
       e.L(done);
     } else {
-      auto addr = ComputeMemoryAddress(e, i.src1);
+      auto addr = ComputeGuestAddress(e, i.src1);
       if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
         if (i.src2.is_constant) {
           uint32_t val =
@@ -833,7 +835,7 @@ struct STORE_I64 : Sequence<STORE_I64, I<OPCODE_STORE, VoidOp, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     // hakuX-Boosted: a64_guest_memory_order = 2.
     const bool ordered = GuestAccessOrdered(e, i.src1);
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    auto addr = ComputeGuestAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src2.is_constant) {
         uint64_t val = xe::byte_swap(static_cast<uint64_t>(i.src2.constant()));
@@ -862,7 +864,7 @@ struct STORE_F32 : Sequence<STORE_F32, I<OPCODE_STORE, VoidOp, I64Op, F32Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     // hakuX-Boosted: a64_guest_memory_order = 2.
     const bool ordered = GuestAccessOrdered(e, i.src1);
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    auto addr = ComputeGuestAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src2.is_constant) {
         uint32_t val =
@@ -893,7 +895,7 @@ struct STORE_F64 : Sequence<STORE_F64, I<OPCODE_STORE, VoidOp, I64Op, F64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     // hakuX-Boosted: a64_guest_memory_order = 2.
     const bool ordered = GuestAccessOrdered(e, i.src1);
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    auto addr = ComputeGuestAddress(e, i.src1);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src2.is_constant) {
         uint64_t val =
@@ -935,22 +937,26 @@ struct STORE_V128
     if (GuestAccessOrdered(e, i.src1)) {
       GuestOrderBarrier(e, Xbyak_aarch64::ISHST);
     }
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    if (need_src_load) {
-      e.mov(e.x17, addr);
-      addr = e.x17;
+    // hakuX-Boosted (translator-lean): a64_fold_address_extend. In the
+    // extended form the address stays in the guest's own register, which
+    // nothing below writes, so it needs no copy.
+    auto addr = ComputeGuestAddress(e, i.src1);
+    if (need_src_load && !addr.extend) {
+      e.mov(e.x17, addr.reg);
+      addr = GuestAddress(e.x17);
     }
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       // Reverse bytes within each 32-bit word, store via scratch v0.
       int idx = SrcVReg(e, i.src2, 0);
       e.rev32(VReg16B(0), VReg16B(idx));
-      e.str(QReg(0), ptr(e.GetMembaseReg(), addr));
+      WithGuestPtr(e, addr, [&](const auto& p) { e.str(QReg(0), p); });
     } else {
       if (i.src2.is_constant) {
         LoadV128Const(e, 0, i.src2.constant());
-        e.str(QReg(0), ptr(e.GetMembaseReg(), addr));
+        WithGuestPtr(e, addr, [&](const auto& p) { e.str(QReg(0), p); });
       } else {
-        e.str(i.src2, ptr(e.GetMembaseReg(), addr));
+        const QReg src(i.src2.reg().getIdx());
+        WithGuestPtr(e, addr, [&](const auto& p) { e.str(src, p); });
       }
     }
     if (IsTracingData()) {

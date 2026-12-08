@@ -9,6 +9,7 @@
 
 #include "xenia/cpu/backend/a64/a64_emitter.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 
@@ -78,6 +79,43 @@ DEFINE_bool(
     "every function that used a short forward branch a second time with the "
     "long form, as if it had been too large.",
     "a64");
+// hakuX-Boosted (translator-lean): see A64Emitter::UseShortBranch.
+DEFINE_bool(
+    a64_short_local_branches, true,
+    "With a64_short_forward_branches, every conditional branch within a "
+    "function takes the one-instruction form, not only those to blocks: the "
+    "branches to a sequence's out-of-line code (the NaN fix-ups, the "
+    "unaligned path of an ordered access, the scheduler's check) and to its "
+    "local labels. Each was an inverted branch over an unconditional one, "
+    "taken on the usual path. The same rule as for blocks keeps it safe: a "
+    "function too large for the short form to be certain to reach is "
+    "emitted again, first with only the bit tests long (if it is under "
+    "1 MiB), then with every branch long. Takes effect for functions "
+    "translated after it is set.",
+    "a64");
+DEFINE_bool(
+    a64_short_branches_test_bit_test_retry, false,
+    "For the translator's tests: emit every function that used a short bit "
+    "test (tbz, tbnz) a second time with the bit tests long and the other "
+    "branches short, as a function between 32 KiB and 1 MiB is.",
+    "a64");
+// hakuX-Boosted (translator-lean): see A64Emitter::AttemptCannotBePlaced.
+DEFINE_bool(
+    a64_short_branches_stop_early, true,
+    "With a64_short_forward_branches, an attempt at a function stops as soon "
+    "as its code passes what a short branch or literal load it has used is "
+    "certain to reach (32 KiB for a bit test, 1 MiB for the rest): the "
+    "function is emitted again whatever the rest holds, so the rest is not "
+    "emitted only to be thrown away. The code kept is the same; a large "
+    "function is translated sooner. Takes effect for functions translated "
+    "after it is set.",
+    "a64");
+DEFINE_bool(
+    a64_short_branches_test_stop_early, false,
+    "For the translator's tests: with a64_short_branches_stop_early, stop an "
+    "attempt that used a short branch or a literal load once its code passes "
+    "64 bytes, as an attempt at a function too large for them is stopped.",
+    "a64");
 
 // hakuX-Boosted: strict guest memory ordering, a diagnostic for the
 // ARM64-only faults (device-logs/gears-freeze/ANALYSIS-2.md section 2.4).
@@ -118,6 +156,54 @@ DEFINE_int32(
     "stack and read-only accesses plain; runs as 1 on a CPU without "
     "FEAT_LRCPC. Takes effect for functions translated after it is set, so "
     "set it in the config before the title starts.",
+    "a64");
+// hakuX-Boosted (translator-lean): see GuestOrderedAccess in a64_seq_util.h.
+DEFINE_bool(
+    a64_ordered_access_out_of_line, true,
+    "With a64_guest_memory_order = 2, the path an ordered load or store "
+    "takes when its address is not naturally aligned (a plain access with a "
+    "barrier) goes to the function's out-of-line code, so the usual path is "
+    "four instructions with no branch taken instead of six with two taken. "
+    "The same instructions run either way. Takes effect for functions "
+    "translated after it is set.",
+    "a64");
+// hakuX-Boosted (translator-lean): see GuestOrderedAccess in a64_seq_util.h.
+DEFINE_bool(
+    a64_ordered_access_constant_alignment, true,
+    "With a64_guest_memory_order = 2, an ordered load or store at a constant "
+    "address (a global variable's) has its alignment known when it is "
+    "translated: only the path it takes is emitted, without the test and "
+    "branch. Takes effect for functions translated after it is set.",
+    "a64");
+// hakuX-Boosted (translator-lean): see ComputeGuestAddress in
+// a64_seq_util.h.
+DEFINE_bool(
+    a64_fold_address_extend, true,
+    "A guest load or store through a register whose address needs no "
+    "fix-up (every one on a 4 KiB host) takes the address's low 32 bits in "
+    "its addressing mode ([membase, wN, uxtw]) instead of copying them into "
+    "a scratch register first: one instruction less at each. Takes effect "
+    "for functions translated after it is set.",
+    "a64");
+// hakuX-Boosted (translator-lean): see A64Emitter::LoadV128Literal.
+DEFINE_bool(
+    a64_v128_literal_pool, true,
+    "A 128-bit constant that no single vector instruction can make (a vperm "
+    "control, a mask, a table row) is loaded from the function's own "
+    "constants with one ldr, where it was built 16 bits at a time in a "
+    "general register and moved over: up to ten instructions. Each value is "
+    "stored once per function, after its code. Within the same rules as "
+    "a64_linked_calls' literals: a function too large for the load to be "
+    "certain to reach is emitted again without. Takes effect for functions "
+    "translated after it is set.",
+    "a64");
+// hakuX-Boosted (translator-lean): see PERMUTE_V128 in a64_seq_vector.cc.
+DEFINE_bool(
+    a64_permute_constant_control, true,
+    "A vperm whose control vector is a constant has its byte indices "
+    "converted to the host's order when it is translated, not each time it "
+    "runs: four instructions less at each. Takes effect for functions "
+    "translated after it is set.",
     "a64");
 
 // hakuX-Boosted: see ComputeMemoryAddress in a64_seq_util.h.
@@ -219,9 +305,23 @@ DEFINE_bool(
     "a64");
 
 // hakuX-Boosted: see A64Emitter::EmitPinnedVerify.
-// hakuX-Boosted: see the block loop in A64Emitter::Emit.
+// hakuX-Boosted (translator-lean): see A64Emitter::PrepareFpcrForBranch.
 DEFINE_bool(
-    a64_fpcr_known_block_entry, false,
+    a64_fpcr_planned_loop_entry, true,
+    "A loop's first block starts with FPCR in a known mode: the one its own "
+    "float code is predicted to need first (VMX for vector float "
+    "arithmetic, scalar for scalar float). Every way in sets it before "
+    "arriving: the code that falls into the block, and every branch to it "
+    "where the mode is not already that one (a back edge whose body ends in "
+    "the mode needs nothing). A vector float loop then stops loading and "
+    "writing FPCR on every pass. Exact: the mode is set on every way in "
+    "whatever the prediction says; a wrong prediction only costs a write. "
+    "Takes effect for functions translated after it is set.",
+    "a64");
+// hakuX-Boosted: see the block loop in A64Emitter::Emit.
+// hakuX-Boosted (translator-lean): true by default, was false.
+DEFINE_bool(
+    a64_fpcr_known_block_entry, true,
     "A block starts with FPCR in the mode its predecessors left it in "
     "when all of them have been emitted before it and agree (straight-line "
     "code and the arms of a branch; not a loop's first block, not the "
@@ -409,10 +509,15 @@ bool A64Emitter::Emit(GuestFunction* function, hir::HIRBuilder* builder,
   // a function are closer than its length), or the assembler refuses one,
   // the function is emitted again from the same HIR with the long form.
   short_forward_ok_ = cvars::a64_short_forward_branches;
+  // hakuX-Boosted (translator-lean): a64_short_local_branches, and a middle
+  // attempt for a function between 32 KiB and 1 MiB: its bit tests (tbz,
+  // tbnz, 14 bits of reach) long, every other branch still short.
+  short_forward14_ok_ = short_forward_ok_;
+  short_local_ok_ = short_forward_ok_ && cvars::a64_short_local_branches;
   linked_calls_ok_ = cvars::a64_linked_calls;
   call_literals_allowed_ = true;
   locals_laid_out_ = false;
-  for (int attempt = 0; attempt < 2; ++attempt) {
+  for (int attempt = 0; attempt < 3; ++attempt) {
     used_short_forward19_ = false;
     used_short_forward14_ = false;
     func_info = {};
@@ -420,37 +525,52 @@ bool A64Emitter::Emit(GuestFunction* function, hir::HIRBuilder* builder,
       emitted = Emit(builder, func_info);
     } catch (const Xbyak_aarch64::Error& e) {
       if (!(used_short_forward19_ || used_short_forward14_ ||
-            !call_literals_.empty())) {
+            !call_literals_.empty() || !v128_literals_.empty())) {
         XELOGE("A64: assembler error while emitting guest function {:08X}: {}",
                current_guest_function_, e.what());
       }
       emitted = false;
     }
     // (A linked call's literal load has the reach of a conditional
-    // branch and is retried on the same terms.)
+    // branch and is retried on the same terms; so has a 128-bit
+    // constant's, a64_v128_literal_pool.)
     const bool used_short = used_short_forward19_ || used_short_forward14_ ||
-                            !call_literals_.empty();
+                            !call_literals_.empty() ||
+                            !v128_literals_.empty();
     if (!used_short) {
       break;
     }
     const size_t size = getSize();
-    const bool too_large =
-        (used_short_forward14_ && size > kNearBranch14) ||
-        size > kNearBranch19;
-    if (emitted && !too_large &&
+    const bool too_large14 = used_short_forward14_ && size > kNearBranch14;
+    const bool too_large19 = size > kNearBranch19;
+    const bool test_bit_tests =
+        cvars::a64_short_branches_test_bit_test_retry &&
+        used_short_forward14_ && short_forward14_ok_;
+    if (emitted && !too_large14 && !too_large19 && !test_bit_tests &&
         !cvars::a64_short_forward_branches_test_retry) {
       break;
     }
-    // Again, long form.
     compiler::translation_stats.short_forward_retries.fetch_add(
         1, std::memory_order_relaxed);
     ResetPerFunctionState();
     source_map_arena_.Reset();
+    emitted = false;
+    if (short_forward14_ok_ && used_short_forward14_ && !too_large19 &&
+        !cvars::a64_short_forward_branches_test_retry) {
+      // Again, with the bit tests long. (Every other short branch and
+      // literal load reaches 1 MiB, more than the function's length.)
+      short_forward14_ok_ = false;
+      continue;
+    }
+    // Again, long form.
     short_forward_ok_ = false;
+    short_forward14_ok_ = false;
+    short_local_ok_ = false;
     linked_calls_ok_ = false;
     call_literals_allowed_ = false;
-    emitted = false;
   }
+  short_forward14_ok_ = false;
+  short_local_ok_ = false;
   short_forward_ok_ = false;
   linked_calls_ok_ = false;
   call_literals_allowed_ = false;
@@ -496,6 +616,90 @@ bool A64Emitter::Emit(GuestFunction* function, hir::HIRBuilder* builder,
   return *out_code_address != nullptr;
 }
 
+// hakuX-Boosted (translator-lean): a64_fpcr_planned_loop_entry. The FPCR
+// mode a block's float code is predicted to switch to first, from its
+// opcodes and types (the sequences that call ChangeFpcrMode: vector float
+// arithmetic, compares and conversions for VMX; scalar float arithmetic,
+// conversions and rounding for scalar), or Unknown when the block has none
+// before something after which the mode is not known (a call, a trap, a
+// write of the rounding mode). The scheduler's check keeps the mode (see
+// EmitPreemptCheck). Only what a wrong answer costs depends on this: the
+// planned mode is set on every way in either way.
+static FPCRMode PredictBlockFpcrMode(const hir::Block* block) {
+  for (auto i = block->instr_head; i; i = i->next) {
+    const hir::Opcode num = i->GetOpcodeNum();
+    if (num == hir::OPCODE_CHECK_PREEMPT) {
+      continue;
+    }
+    if ((i->opcode->flags & hir::OPCODE_FLAG_VOLATILE) ||
+        num == hir::OPCODE_SET_ROUNDING_MODE || num == hir::OPCODE_SET_NJM) {
+      return FPCRMode::Unknown;
+    }
+    const bool dest_vec = i->dest && i->dest->type == hir::VEC128_TYPE;
+    const bool dest_float =
+        i->dest && (i->dest->type == hir::FLOAT32_TYPE ||
+                    i->dest->type == hir::FLOAT64_TYPE);
+    switch (num) {
+      case hir::OPCODE_ADD:
+      case hir::OPCODE_SUB:
+      case hir::OPCODE_MUL:
+      case hir::OPCODE_DIV:
+      case hir::OPCODE_MUL_ADD:
+      case hir::OPCODE_MUL_SUB:
+      case hir::OPCODE_SQRT:
+      case hir::OPCODE_RECIP:
+      case hir::OPCODE_RSQRT:
+      case hir::OPCODE_ROUND:
+        if (dest_vec) {
+          return FPCRMode::Vmx;
+        }
+        if (dest_float) {
+          return FPCRMode::Fpu;
+        }
+        break;
+      case hir::OPCODE_MAX:
+      case hir::OPCODE_MIN:
+      case hir::OPCODE_ABS:
+      case hir::OPCODE_NEG:
+      case hir::OPCODE_POW2:
+      case hir::OPCODE_LOG2:
+        if (dest_vec) {
+          return FPCRMode::Vmx;
+        }
+        break;
+      case hir::OPCODE_DOT_PRODUCT_3:
+      case hir::OPCODE_DOT_PRODUCT_4:
+      case hir::OPCODE_VECTOR_CONVERT_F2I:
+      case hir::OPCODE_VECTOR_CONVERT_I2F:
+        return FPCRMode::Vmx;
+      case hir::OPCODE_VECTOR_COMPARE_EQ:
+      case hir::OPCODE_VECTOR_COMPARE_SGT:
+      case hir::OPCODE_VECTOR_COMPARE_SGE:
+      case hir::OPCODE_VECTOR_COMPARE_UGT:
+      case hir::OPCODE_VECTOR_COMPARE_UGE:
+      case hir::OPCODE_VECTOR_MAX:
+      case hir::OPCODE_VECTOR_MIN:
+        if (i->flags == hir::FLOAT32_TYPE) {
+          return FPCRMode::Vmx;
+        }
+        break;
+      case hir::OPCODE_CONVERT:
+      case hir::OPCODE_TO_SINGLE: {
+        const hir::Value* src = i->src1.value;
+        const bool src_float = src && (src->type == hir::FLOAT32_TYPE ||
+                                       src->type == hir::FLOAT64_TYPE);
+        if (dest_float || src_float) {
+          return FPCRMode::Fpu;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return FPCRMode::Unknown;
+}
+
 bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
   using hir::OpcodeSignatureType;  // for the GET_OPCODE_SIG_TYPE macros
   // hakuX-Boosted: the guest registers this function keeps in host
@@ -511,6 +715,7 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
                          ? nullptr
                          : &builder->pin_home_verify();
   call_literals_.clear();
+  v128_literals_.clear();  // hakuX-Boosted (translator-lean)
   pins_.clear();
   pins_live_ = false;
   pin_verify_ = cvars::a64_pin_verify;
@@ -761,12 +966,79 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
       }
     }
   }
+  // hakuX-Boosted (translator-lean): a64_fpcr_planned_loop_entry. A block
+  // a branch goes back to (from itself or a block after it) is a loop's
+  // first block. Its mode is the one its first float instruction is
+  // predicted to switch to; every way into it sets that mode
+  // (PrepareFpcrForBranch for the branches, the code below for falling in
+  // and for the function's entry), so it starts in it. Blocks are entered
+  // by the branches that name their labels and by falling in, and by
+  // nothing else (as for a64_fpcr_known_block_entry above), so a function
+  // with a branch this cannot follow plans nothing.
+  fpcr_planned_.clear();
+  std::unordered_map<const hir::Block*, FPCRMode> fpcr_planned_blocks;
+  if (cvars::a64_fpcr_planned_loop_entry) {
+    std::unordered_map<const hir::Block*, uint32_t> order;
+    uint32_t ordinal = 0;
+    for (auto b = builder->first_block(); b; b = b->next) {
+      order[b] = ordinal++;
+    }
+    std::vector<const hir::Block*> headers;
+    bool followable = true;
+    for (auto b = builder->first_block(); b && followable; b = b->next) {
+      for (auto i = b->instr_head; i; i = i->next) {
+        const hir::Opcode num = i->GetOpcodeNum();
+        if (num != hir::OPCODE_BRANCH && num != hir::OPCODE_BRANCH_TRUE &&
+            num != hir::OPCODE_BRANCH_FALSE) {
+          continue;
+        }
+        const hir::Label* label = branch_target(i);
+        auto target = label ? order.find(label->block) : order.end();
+        if (target == order.end()) {
+          followable = false;
+          break;
+        }
+        if (target->second <= order[b] &&
+            std::find(headers.begin(), headers.end(), label->block) ==
+                headers.end()) {
+          headers.push_back(label->block);
+        }
+      }
+    }
+    if (followable) {
+      for (const hir::Block* header : headers) {
+        const FPCRMode mode = PredictBlockFpcrMode(header);
+        if (mode == FPCRMode::Unknown) {
+          continue;
+        }
+        fpcr_planned_blocks[header] = mode;
+        for (auto l = header->label_head; l; l = l->next) {
+          fpcr_planned_[&GetLabel(l->id)] = mode;
+        }
+      }
+    }
+  }
+  bool fpcr_plan_first_block = true;
   bool fpcr_first_block = true;
   bool fpcr_previous_falls_through = false;
   FPCRMode fpcr_previous_end = FPCRMode::Unknown;
   // hakuX-Boosted: a64_guest_memory_order, read once per function.
   const int guest_order_level = GuestMemoryOrderLevel();
   while (block) {
+    // hakuX-Boosted (translator-lean): a64_fpcr_planned_loop_entry. Falling
+    // into a planned block (or entering the function at one) sets its mode
+    // here, before its labels, so the branches to it are not affected.
+    FPCRMode fpcr_plan = FPCRMode::Unknown;
+    if (!fpcr_planned_blocks.empty()) {
+      auto plan = fpcr_planned_blocks.find(block);
+      if (plan != fpcr_planned_blocks.end()) {
+        fpcr_plan = plan->second;
+        if (fpcr_plan_first_block || fpcr_previous_falls_through) {
+          EmitFpcrSwitch(fpcr_plan, 17);
+        }
+      }
+    }
+    fpcr_plan_first_block = false;
     // Reset FPCR tracking on each block entry (we don't know which
     // predecessor ran, so mode is unknown).
     FPCRMode fpcr_entry = FPCRMode::Unknown;
@@ -798,6 +1070,9 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
       }
     }
     fpcr_first_block = false;
+    if (fpcr_plan != FPCRMode::Unknown) {
+      fpcr_entry = fpcr_plan;  // every way in has set it
+    }
     if (fpcr_entry != FPCRMode::Unknown) {
       fpcr_mode_ = fpcr_entry;
       compiler::translation_stats.fpcr_known_entries.fetch_add(
@@ -842,7 +1117,8 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
         add(x0, x0, 1);
         str(x0, ptr(x1));
         L(same);
-        if (!cvars::a64_fpcr_known_block_entry) {
+        if (!cvars::a64_fpcr_known_block_entry &&
+            fpcr_plan == FPCRMode::Unknown) {
           // Checking only: emit what would have been emitted without.
           fpcr_mode_ = FPCRMode::Unknown;
         }
@@ -1151,11 +1427,15 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
       } catch (const Xbyak_aarch64::Error& e) {
         // Uncaught this aborts the process with no context, so name the opcode
         // and the guest function and fail just this compile.
-        XELOGE(
-            "A64: assembler rejected HIR opcode {} in guest function {:08X}: "
-            "{}",
-            hir::GetOpcodeName(instr->GetOpcodeInfo()), current_guest_function_,
-            e.what());
+        // hakuX-Boosted (translator-lean): not when a short branch may be
+        // what was refused; the caller retries with the long form.
+        if (!(used_short_forward19_ || used_short_forward14_)) {
+          XELOGE(
+              "A64: assembler rejected HIR opcode {} in guest function "
+              "{:08X}: {}",
+              hir::GetOpcodeName(instr->GetOpcodeInfo()),
+              current_guest_function_, e.what());
+        }
         return false;
       }
       if (!selected) {
@@ -1166,6 +1446,12 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
         return false;
       }
       instr = new_tail;
+      // hakuX-Boosted (translator-lean): a64_short_branches_stop_early. The
+      // caller emits the function again from here, as after an assembler
+      // error above.
+      if (AttemptCannotBePlaced()) {
+        return false;
+      }
     }
 
     // hakuX-Boosted: a64_fpcr_known_block_entry, what the next block
@@ -1178,6 +1464,9 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
 
     block = block->next;
   }
+
+  // hakuX-Boosted (translator-lean): the tail code branches to no block.
+  fpcr_planned_.clear();
 
   // hakuX-Boosted: every branch to the epilog wrote the pinned registers
   // back first (returns are sync points). Falling off the last block into it
@@ -1232,8 +1521,13 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
     try {
       tail_item.func(*this, tail_item.label);
     } catch (const Xbyak_aarch64::Error& e) {
-      XELOGE("A64: assembler rejected tail code in guest function {:08X}: {}",
-             current_guest_function_, e.what());
+      // hakuX-Boosted (translator-lean): a short branch out of range is
+      // retried with the long form (see the caller), not an error.
+      if (!(used_short_forward19_ || used_short_forward14_)) {
+        XELOGE(
+            "A64: assembler rejected tail code in guest function {:08X}: {}",
+            current_guest_function_, e.what());
+      }
       return false;
     }
   }
@@ -1274,6 +1568,21 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
     }
     compiler::translation_stats.linked_call_sites.fetch_add(
         linked, std::memory_order_relaxed);
+  }
+  // hakuX-Boosted (translator-lean): a64_v128_literal_pool, the function's
+  // 128-bit constants, 16 bytes each on a 16-byte boundary, the low half
+  // first (as ldr q puts it in the register's low 64 bits).
+  if (!v128_literals_.empty()) {
+    while (getSize() & 15) {
+      nop();
+    }
+    for (const auto& literal : v128_literals_) {
+      L(*literal.label);
+      dd(static_cast<uint32_t>(literal.low));
+      dd(static_cast<uint32_t>(literal.low >> 32));
+      dd(static_cast<uint32_t>(literal.high));
+      dd(static_cast<uint32_t>(literal.high >> 32));
+    }
   }
   code_offsets.tail = getSize();
 
@@ -1331,6 +1640,7 @@ void A64Emitter::ResetPerFunctionState() {
 
   // hakuX-Boosted: keyed by the labels deleted below.
   bound_label_offsets_.clear();
+  fpcr_planned_.clear();  // hakuX-Boosted (translator-lean)
   block_labels_.clear();
   fuse_compare_pending_ = false;
   fused_cond_valid_ = false;
@@ -1377,6 +1687,26 @@ bool A64Emitter::IsNearBoundLabel(const Xbyak_aarch64::Label& label,
   return here >= it->second && here - it->second <= max_distance;
 }
 
+// hakuX-Boosted (translator-lean): a64_short_branches_stop_early. True once
+// this attempt has used a short branch or a literal load and its code has
+// passed what that is certain to reach. Code is only ever added, so the
+// function will be at least this long, and Emit (GuestFunction) would emit
+// it again whatever the rest held: the same attempt follows (bit tests long
+// below 1 MiB, everything long above) as if the whole had been emitted.
+bool A64Emitter::AttemptCannotBePlaced() const {
+  if (!cvars::a64_short_branches_stop_early) {
+    return false;
+  }
+  const size_t size = getSize();
+  const bool used_short = used_short_forward19_ || used_short_forward14_ ||
+                          !call_literals_.empty() || !v128_literals_.empty();
+  if (cvars::a64_short_branches_test_stop_early) {
+    return used_short && size > 64;
+  }
+  return (used_short_forward14_ && size > kNearBranch14) ||
+         (used_short && size > kNearBranch19);
+}
+
 bool A64Emitter::UseShortBranch(const Xbyak_aarch64::Label& label,
                                 size_t max_distance) {
   if (IsNearBoundLabel(label, max_distance)) {
@@ -1386,8 +1716,19 @@ bool A64Emitter::UseShortBranch(const Xbyak_aarch64::Label& label,
   // block, and the test at a return branches to it.
   const bool is_epilog =
       lean_calls_ && epilog_label_ && &label == epilog_label_;
-  if (!short_forward_ok_ || bound_label_offsets_.count(&label) ||
-      !(block_labels_.count(&label) || is_epilog)) {
+  if (!short_forward_ok_ || bound_label_offsets_.count(&label)) {
+    return false;
+  }
+  if (max_distance == kNearBranch14 && !short_forward14_ok_) {
+    return false;
+  }
+  // hakuX-Boosted (translator-lean): a64_short_local_branches. Any other
+  // label too: every label the emitter uses is placed in this function's
+  // own code (its blocks, its epilog, its sequences' local labels, its tail
+  // code), forward or back, so the distance is under the function's length
+  // and the same retry covers it. A block label already placed and too far
+  // was answered above.
+  if (!(block_labels_.count(&label) || is_epilog || short_local_ok_)) {
     return false;
   }
   (max_distance == kNearBranch14 ? used_short_forward14_
@@ -1569,8 +1910,46 @@ const hir::Instr* A64Emitter::FindFusableBranch(
   return nullptr;
 }
 
+// hakuX-Boosted (translator-lean): a64_fpcr_planned_loop_entry.
+void A64Emitter::EmitFpcrSwitch(FPCRMode mode, int scratch_idx) {
+  if (fpcr_mode_ == mode || mode == FPCRMode::Unknown) {
+    return;
+  }
+  fpcr_mode_ = mode;
+  compiler::translation_stats.fpcr_sets_emitted.fetch_add(
+      1, std::memory_order_relaxed);
+  ldr(WReg(scratch_idx),
+      Xbyak_aarch64::ptr(GetBackendCtxReg(),
+                         static_cast<uint32_t>(
+                             mode == FPCRMode::Vmx
+                                 ? offsetof(A64BackendContext, fpcr_vmx)
+                                 : offsetof(A64BackendContext, fpcr_fpu))));
+  msr(3, 3, 4, 4, 0, XReg(scratch_idx));  // msr FPCR, xN
+}
+
+void A64Emitter::PrepareFpcrForBranch(const Xbyak_aarch64::Label& label,
+                                      int cond_idx) {
+  if (fpcr_planned_.empty()) {
+    return;
+  }
+  auto it = fpcr_planned_.find(&label);
+  if (it == fpcr_planned_.end()) {
+    return;
+  }
+  // Not w0: a branch's condition can be in it (the float forms of
+  // BRANCH_TRUE). x16 and x17 hold nothing at a branch to a block. ldr and
+  // msr FPCR leave the flags alone, so a fused compare's still hold.
+  EmitFpcrSwitch(it->second, cond_idx == 17 ? 16 : 17);
+}
+
+void A64Emitter::b(const Xbyak_aarch64::Label& label) {
+  PrepareFpcrForBranch(label);
+  CodeGenerator::b(label);
+}
+
 void A64Emitter::b(const Xbyak_aarch64::Cond cond,
                    const Xbyak_aarch64::Label& label) {
+  PrepareFpcrForBranch(label);
   if (UseShortBranch(label, kNearBranch19)) {
     CodeGenerator::b(cond, label);
     return;
@@ -1583,6 +1962,7 @@ void A64Emitter::b(const Xbyak_aarch64::Cond cond,
 
 void A64Emitter::cbz(const Xbyak_aarch64::WReg& rt,
                      const Xbyak_aarch64::Label& label) {
+  PrepareFpcrForBranch(label, rt.getIdx());
   if (UseShortBranch(label, kNearBranch19)) {
     CodeGenerator::cbz(rt, label);
     return;
@@ -1595,6 +1975,7 @@ void A64Emitter::cbz(const Xbyak_aarch64::WReg& rt,
 
 void A64Emitter::cbz(const Xbyak_aarch64::XReg& rt,
                      const Xbyak_aarch64::Label& label) {
+  PrepareFpcrForBranch(label, rt.getIdx());
   if (UseShortBranch(label, kNearBranch19)) {
     CodeGenerator::cbz(rt, label);
     return;
@@ -1607,6 +1988,7 @@ void A64Emitter::cbz(const Xbyak_aarch64::XReg& rt,
 
 void A64Emitter::cbnz(const Xbyak_aarch64::WReg& rt,
                       const Xbyak_aarch64::Label& label) {
+  PrepareFpcrForBranch(label, rt.getIdx());
   if (UseShortBranch(label, kNearBranch19)) {
     CodeGenerator::cbnz(rt, label);
     return;
@@ -1619,6 +2001,7 @@ void A64Emitter::cbnz(const Xbyak_aarch64::WReg& rt,
 
 void A64Emitter::cbnz(const Xbyak_aarch64::XReg& rt,
                       const Xbyak_aarch64::Label& label) {
+  PrepareFpcrForBranch(label, rt.getIdx());
   if (UseShortBranch(label, kNearBranch19)) {
     CodeGenerator::cbnz(rt, label);
     return;
@@ -1631,6 +2014,7 @@ void A64Emitter::cbnz(const Xbyak_aarch64::XReg& rt,
 
 void A64Emitter::tbz(const Xbyak_aarch64::WReg& rt, uint32_t imm,
                      const Xbyak_aarch64::Label& label) {
+  PrepareFpcrForBranch(label, rt.getIdx());
   if (UseShortBranch(label, kNearBranch14)) {
     CodeGenerator::tbz(rt, imm, label);
     return;
@@ -1643,6 +2027,7 @@ void A64Emitter::tbz(const Xbyak_aarch64::WReg& rt, uint32_t imm,
 
 void A64Emitter::tbz(const Xbyak_aarch64::XReg& rt, uint32_t imm,
                      const Xbyak_aarch64::Label& label) {
+  PrepareFpcrForBranch(label, rt.getIdx());
   if (UseShortBranch(label, kNearBranch14)) {
     CodeGenerator::tbz(rt, imm, label);
     return;
@@ -1655,6 +2040,7 @@ void A64Emitter::tbz(const Xbyak_aarch64::XReg& rt, uint32_t imm,
 
 void A64Emitter::tbnz(const Xbyak_aarch64::WReg& rt, uint32_t imm,
                       const Xbyak_aarch64::Label& label) {
+  PrepareFpcrForBranch(label, rt.getIdx());
   if (UseShortBranch(label, kNearBranch14)) {
     CodeGenerator::tbnz(rt, imm, label);
     return;
@@ -1667,6 +2053,7 @@ void A64Emitter::tbnz(const Xbyak_aarch64::WReg& rt, uint32_t imm,
 
 void A64Emitter::tbnz(const Xbyak_aarch64::XReg& rt, uint32_t imm,
                       const Xbyak_aarch64::Label& label) {
+  PrepareFpcrForBranch(label, rt.getIdx());
   if (UseShortBranch(label, kNearBranch14)) {
     CodeGenerator::tbnz(rt, imm, label);
     return;
@@ -1796,6 +2183,30 @@ void A64Emitter::EmitCallReturnAddress() {
   if (!(x0_const_valid_ && x0_const_ == address)) {
     mov(x0, address);
   }
+}
+
+// hakuX-Boosted (translator-lean): a64_v128_literal_pool. Only while a
+// guest function is being emitted with literals allowed (not in the
+// helpers' thunks, not in the attempt at a function too large for the load
+// to reach): the constants are emitted after the function's tail code,
+// which every sequence's and every tail item's loads precede.
+bool A64Emitter::LoadV128Literal(int vreg_idx, const vec128_t& value) {
+  if (!cvars::a64_v128_literal_pool || !call_literals_allowed_) {
+    return false;
+  }
+  Xbyak_aarch64::Label* label = nullptr;
+  for (const auto& literal : v128_literals_) {
+    if (literal.low == value.low && literal.high == value.high) {
+      label = literal.label;
+      break;
+    }
+  }
+  if (!label) {
+    label = &NewCachedLabel();
+    v128_literals_.push_back({value.low, value.high, label});
+  }
+  ldr(Xbyak_aarch64::QReg(vreg_idx), *label);
+  return true;
 }
 
 void A64Emitter::EmitLoadCallTarget(uint64_t host_address) {
@@ -2531,8 +2942,9 @@ uint32_t A64Emitter::MapReg(const hir::Value* v, const uint32_t* map, int count,
 
 void A64Emitter::EmitPreemptCheck(uint32_t guest_address) {
   // Only safe at a block head, where the per-block register allocator leaves no
-  // guest value live and ForgetFpcrMode has already run, so the unannounced
-  // guest->host call cannot lose a register or desync the mode tracking.
+  // guest value live, so the unannounced guest->host call cannot lose a
+  // register. (The FPCR mode tracked there is put back after a yield; see
+  // restore_mode below.)
   //
   // Tests the preempt flag other threads raise. The cold path clears it, a
   // deferred yield re-sets it.
@@ -2548,9 +2960,23 @@ void A64Emitter::EmitPreemptCheck(uint32_t guest_address) {
   const bool sync_pins = pins_live_;
   const uint32_t flush_mask = pin_cur_dirty_;
   const uint32_t reload_mask = pin_cur_live_after_;
+  // hakuX-Boosted (translator-lean): the block may start in a known FPCR
+  // mode (a64_fpcr_known_block_entry, a64_fpcr_planned_loop_entry). The
+  // guest-to-host thunk puts the scalar value back after the host call, so
+  // after a yield the VMX value is loaded again; the scalar one is already
+  // there, and an unknown mode needs nothing. The usual path is untouched.
+  const bool restore_vmx = fpcr_mode_ == FPCRMode::Vmx;
+  const auto restore_mode = [restore_vmx](A64Emitter& e) {
+    if (restore_vmx) {
+      e.ldr(e.w0, ptr(e.GetBackendCtxReg(),
+                      static_cast<uint32_t>(
+                          offsetof(A64BackendContext, fpcr_vmx))));
+      e.msr(3, 3, 4, 4, 0, e.x0);  // msr FPCR, x0
+    }
+  };
   Label& do_yield =
-      AddToTail([&after, flag_offset, sync_pins, flush_mask,
-                 reload_mask](A64Emitter& e, Label&) {
+      AddToTail([&after, flag_offset, sync_pins, flush_mask, reload_mask,
+                 restore_mode](A64Emitter& e, Label&) {
         // hakuX-Boosted: the clearing of the flag, the test for a handler
         // and the call are the same at every check and live in one thunk
         // (A64HelperEmitter::EmitPreemptYieldThunk); only the pinned
@@ -2564,6 +2990,7 @@ void A64Emitter::EmitPreemptCheck(uint32_t guest_address) {
           if (sync_pins) {
             e.EmitPinnedReload(reload_mask);
           }
+          restore_mode(e);
           e.b(after);
           return;
         }
@@ -2586,6 +3013,7 @@ void A64Emitter::EmitPreemptCheck(uint32_t guest_address) {
         if (sync_pins) {
           e.EmitPinnedReload(reload_mask);
         }
+        restore_mode(e);
         e.b(after);
       });
   if (cvars::log_safepoint_pc && guest_address) {

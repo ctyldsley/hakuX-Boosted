@@ -28,6 +28,13 @@ on:
         description: Commit or branch to compare against (empty = the merge base with claude/merge-1123)
         required: false
         default: ''
+      # hakuX-Boosted (translator-lean): the core's settings for both sides,
+      # space-separated name=value (a64_guest_memory_order=2, as the device
+      # runs, for instance).
+      settings:
+        description: Settings for both sides, space-separated name=value
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -74,7 +81,11 @@ jobs:
           git fetch --no-tags origin "+refs/heads/$BASE_BRANCH:refs/remotes/origin/$BASE_BRANCH"
           if [ -n "$INPUT_BASE" ]; then
             git fetch --no-tags origin "$INPUT_BASE" || true
-            base=$(git rev-parse "origin/$INPUT_BASE" 2> /dev/null || git rev-parse "$INPUT_BASE")
+            # hakuX-Boosted (translator-lean): --verify, so that a commit
+            # (which has no origin/ name) is taken as itself; without it the
+            # first rev-parse printed the name it could not resolve.
+            base=$(git rev-parse --verify --quiet "origin/$INPUT_BASE^{commit}" ||
+                   git rev-parse --verify "$INPUT_BASE^{commit}")
           else
             base=$(git merge-base HEAD "origin/$BASE_BRANCH")
           fi
@@ -171,6 +182,8 @@ jobs:
           test ! -e "$RUNNER_TEMP/bin/base/FAILED" || { cat "$RUNNER_TEMP/bin/base/FAILED"; exit 1; }
 
       - name: Run
+        env:
+          BENCH_SETTINGS: ${{ inputs.settings }}
         run: |
           mkdir -p results
           status=0
@@ -182,8 +195,9 @@ jobs:
             for side in base head; do
               pages=""
               [ "$round" = 1 ] && pages=1
+              # shellcheck disable=SC2086
               ROUNDS=1 PAGE_16K=$pages boosted/bench/jit/run-jit.sh "$RUNNER_TEMP/bin/$side/core" \
-                "$RUNNER_TEMP/images" "results/$side.jsonl" || { [ "$side" = head ] && status=1; }
+                "$RUNNER_TEMP/images" "results/$side.jsonl" $BENCH_SETTINGS || { [ "$side" = head ] && status=1; }
             done
           done
           echo "RUN_STATUS=$status" >> "$GITHUB_ENV"

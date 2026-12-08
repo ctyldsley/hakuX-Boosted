@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "xenia/base/arena.h"
+#include "xenia/base/vec128.h"  // hakuX-Boosted (translator-lean)
 #include "xenia/cpu/backend/code_cache_base.h"
 #include "xenia/cpu/function.h"
 #include "xenia/cpu/function_trace_data.h"
@@ -229,6 +230,18 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
     fpcr_mode_ = FPCRMode::Unknown;
   }
   bool ChangeFpcrMode(FPCRMode new_mode, bool already_set = false);
+  // hakuX-Boosted (translator-lean): a64_fpcr_planned_loop_entry. Loads and
+  // writes FPCR for |mode| through the scratch register given (not w0, which
+  // may hold a branch's condition) unless it is in that mode already.
+  void EmitFpcrSwitch(FPCRMode mode, int scratch_idx);
+  // Before a branch to |label|: if it is a block planned to start in a
+  // mode, set that mode (through x17, or x16 when |cond_idx| is 17).
+  void PrepareFpcrForBranch(const Xbyak_aarch64::Label& label,
+                            int cond_idx = -1);
+  // hakuX-Boosted (translator-lean): a64_v128_literal_pool. Loads |value|
+  // into q|vreg_idx| from the function's constants and returns true, or
+  // returns false (emitting nothing) where that is not allowed.
+  bool LoadV128Literal(int vreg_idx, const vec128_t& value);
   bool IsFeatureEnabled(uint64_t feature_flag) const {
     return (feature_flags_ & feature_flag) == feature_flag;
   }
@@ -254,6 +267,9 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   using Xbyak_aarch64::CodeGenerator::cbz;
   using Xbyak_aarch64::CodeGenerator::tbnz;
   using Xbyak_aarch64::CodeGenerator::tbz;
+  // hakuX-Boosted (translator-lean): the unconditional form too, for
+  // PrepareFpcrForBranch.
+  void b(const Xbyak_aarch64::Label& label);
   void b(const Xbyak_aarch64::Cond cond, const Xbyak_aarch64::Label& label);
   void cbz(const Xbyak_aarch64::WReg& rt, const Xbyak_aarch64::Label& label);
   void cbz(const Xbyak_aarch64::XReg& rt, const Xbyak_aarch64::Label& label);
@@ -486,8 +502,16 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   // this attempt at the function allows that (see Emit: a function too
   // large for it is emitted a second time without).
   bool UseShortBranch(const Xbyak_aarch64::Label& label, size_t max_distance);
+  // hakuX-Boosted (translator-lean): a64_short_branches_stop_early.
+  bool AttemptCannotBePlaced() const;
   std::unordered_set<const Xbyak_aarch64::Label*> block_labels_;
   bool short_forward_ok_ = false;
+  // hakuX-Boosted (translator-lean): a64_short_local_branches (any label of
+  // the function, not only blocks), and whether bit tests may be short in
+  // this attempt (not in the middle attempt at a function of 32 KiB to
+  // 1 MiB).
+  bool short_local_ok_ = false;
+  bool short_forward14_ok_ = false;
   // hakuX-Boosted: a64_linked_calls. The literals of this function's linked
   // call sites, emitted after its tail code. linked_calls_ok_ is cleared
   // for the second attempt at a function too large for a literal load to
@@ -513,6 +537,15 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   // Cleared for the second attempt at a function too large for a literal
   // load to be certain to reach.
   bool call_literals_allowed_ = false;
+  // hakuX-Boosted (translator-lean): a64_v128_literal_pool, the function's
+  // 128-bit constants (one entry per value), emitted after its call
+  // literals.
+  struct V128Literal {
+    uint64_t low;
+    uint64_t high;
+    Xbyak_aarch64::Label* label;
+  };
+  std::vector<V128Literal> v128_literals_;
   // x0 <- the return address for the call being emitted.
   void EmitCallReturnAddress();
   // x9 <- the host address of a function that has code: three instructions
@@ -587,6 +620,9 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   bool skip_next_cmp_ = false;
 
   FPCRMode fpcr_mode_ = FPCRMode::Unknown;
+  // hakuX-Boosted (translator-lean): a64_fpcr_planned_loop_entry, the
+  // planned blocks' labels and their modes (see Emit).
+  std::unordered_map<const Xbyak_aarch64::Label*, FPCRMode> fpcr_planned_;
   bool synchronize_stack_on_next_instruction_ = false;
   // hakuX-Boosted: a64_frame_chain. The host return address (and the
   // caller's x29) back from the frame, and the guest return address into

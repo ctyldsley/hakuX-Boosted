@@ -977,6 +977,20 @@ struct PERMUTE_V128
       e.orr(VReg(1).b16, VReg(i.src3.reg().getIdx()).b16,
             VReg(i.src3.reg().getIdx()).b16);
     }
+    // hakuX-Boosted (translator-lean): a64_permute_constant_control. A
+    // constant control's TBL indices are worked out here, as the four
+    // instructions below would at run time: each byte XOR 3, then its low
+    // five bits.
+    if (i.src1.is_constant && cvars::a64_permute_constant_control) {
+      const vec128_t ctrl_value = i.src1.constant();
+      vec128_t indices = {};
+      for (int k = 0; k < 16; ++k) {
+        indices.u8[k] = static_cast<uint8_t>((ctrl_value.u8[k] ^ 0x03) & 0x1F);
+      }
+      LoadV128Const(e, 3, indices);
+      e.tbl(VReg(d).b16, VReg(0).b16, 2, VReg(3).b16);
+      return;
+    }
     // Load control vector into v2, XOR each byte with 3 for endian swap.
     int ctrl;
     if (i.src1.is_constant) {
