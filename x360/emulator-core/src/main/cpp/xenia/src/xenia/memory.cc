@@ -230,7 +230,9 @@ Memory::~Memory() {
 }
 
 bool Memory::Initialize() {
-  file_name_ = fmt::format("xenia_memory_{}", Clock::QueryHostTickCount());
+  // hakuX-Boosted: unique to this process and this Memory (see
+  // UniqueFileMappingName).
+  file_name_ = xe::memory::UniqueFileMappingName("xenia_memory");
 
   // Create main page file-backed mapping. This is all reserved but
   // uncommitted (so it shouldn't expand page file).

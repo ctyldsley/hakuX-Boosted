@@ -599,7 +599,15 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path,
     std::snprintf(hash_buf, sizeof(hash_buf), "/%016zx", h);
     shm_name = hash_buf;
   }
-  int ret = shm_open(shm_name.c_str(), oflag, 0777);
+  // hakuX-Boosted: always a new file, never one another mapping has open
+  // (processes given the same name used to share guest memory and code
+  // caches). A name already there can only be one left by a process that
+  // died: it is replaced.
+  int ret = shm_open(shm_name.c_str(), oflag | O_EXCL, 0777);
+  if (ret < 0 && errno == EEXIST) {
+    shm_unlink(shm_name.c_str());
+    ret = shm_open(shm_name.c_str(), oflag | O_EXCL, 0777);
+  }
   if (ret < 0) {
     XELOGE("shm_open({}) failed: {} ({})", shm_name, strerror(errno), errno);
     return kFileMappingHandleInvalid;
@@ -620,7 +628,15 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path,
   return ret;
 #else
   auto full_path = "/" / path;
-  int ret = shm_open(full_path.c_str(), oflag, 0777);
+  // hakuX-Boosted: always a new file, never one another mapping has open
+  // (processes given the same name used to share guest memory and code
+  // caches). A name already there can only be one left by a process that
+  // died: it is replaced.
+  int ret = shm_open(full_path.c_str(), oflag | O_EXCL, 0777);
+  if (ret < 0 && errno == EEXIST) {
+    shm_unlink(full_path.c_str());
+    ret = shm_open(full_path.c_str(), oflag | O_EXCL, 0777);
+  }
   if (ret < 0) {
     XELOGE("shm_open({}) failed: {} ({})", full_path.string(), strerror(errno),
            errno);

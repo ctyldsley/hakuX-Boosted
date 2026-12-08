@@ -13,6 +13,7 @@
 #include "xenia/base/literals.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
+#include "xenia/base/memory.h"
 #include "xenia/base/platform.h"
 #include "xenia/base/string_buffer.h"
 #include "xenia/cpu/compiler/translation_stats.h"
@@ -833,6 +834,63 @@ bool RunTests(const std::vector<std::string>& test_names) {
   return failed_count ? false : true;
 }
 
+// hakuX-Boosted: two file mappings created under one name must not share
+// their pages. The shards of these tests run at once, and their guest memory
+// and code caches were named after the host tick count alone: processes that
+// read the same count shared them and ran or read each other's code and data
+// (wrong results in random tests and crashes, most often under qemu, whose
+// counter is coarse). Checked at every start, so in every run.
+static bool CheckFileMappingsArePrivate() {
+#if (XE_PLATFORM_LINUX || XE_PLATFORM_MAC) && !XE_PLATFORM_ANDROID &&     !XE_PLATFORM_xendroid
+  const std::string name =
+      xe::memory::UniqueFileMappingName("xenia_test_mapping");
+  if (name == xe::memory::UniqueFileMappingName("xenia_test_mapping")) {
+    fprintf(stderr, "Two file mappings were given the same name (%s)
+",
+            name.c_str());
+    return false;
+  }
+  constexpr size_t kLength = 0x1000;
+  const auto invalid = xe::memory::kFileMappingHandleInvalid;
+  auto first = xe::memory::CreateFileMappingHandle(
+      name, kLength, xe::memory::PageAccess::kReadWrite, true);
+  auto second = xe::memory::CreateFileMappingHandle(
+      name, kLength, xe::memory::PageAccess::kReadWrite, true);
+  bool ok = false;
+  if (first != invalid && second != invalid) {
+    auto* a = static_cast<uint8_t*>(xe::memory::MapFileView(
+        first, nullptr, kLength, xe::memory::PageAccess::kReadWrite, 0));
+    auto* b = static_cast<uint8_t*>(xe::memory::MapFileView(
+        second, nullptr, kLength, xe::memory::PageAccess::kReadWrite, 0));
+    if (a && b) {
+      a[0] = 0x5A;
+      ok = b[0] == 0;
+    }
+    if (a) {
+      xe::memory::UnmapFileView(first, a, kLength);
+    }
+    if (b) {
+      xe::memory::UnmapFileView(second, b, kLength);
+    }
+  }
+  if (first != invalid) {
+    xe::memory::CloseFileMappingHandle(first, name);
+  }
+  if (second != invalid) {
+    xe::memory::CloseFileMappingHandle(second, name);
+  }
+  if (!ok) {
+    fprintf(stderr,
+            "Two file mappings created under one name share their pages: "
+            "processes running at once would share guest memory and code
+");
+  }
+  return ok;
+#else
+  return true;
+#endif
+}
+
 int main(const std::vector<std::string>& args) {
   // hakuX-Boosted: the console entry point this runner is built with does
   // not start the log, so nothing the translator logged was ever seen. With
@@ -853,6 +911,9 @@ int main(const std::vector<std::string>& args) {
   // Fall back to --test_name flag if no positional args given
   if (test_names.empty() && !cvars::test_name.empty()) {
     test_names.push_back(cvars::test_name);
+  }
+  if (!CheckFileMappingsArePrivate()) {
+    return 1;
   }
   return RunTests(test_names) ? 0 : 1;
 }

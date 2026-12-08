@@ -230,6 +230,13 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length,
                   PageAccess access, size_t file_offset);
 bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length);
 
+// hakuX-Boosted: a name for CreateFileMappingHandle that no other mapping of
+// this process, or of any other running process, has: the prefix, the
+// process ID and a count. (Names taken from the host tick count alone were
+// the same in processes started together, such as the translator tests'
+// shards, which then shared guest memory and code caches.)
+std::string UniqueFileMappingName(std::string_view prefix);
+
 inline size_t hash_combine(size_t seed) { return seed; }
 
 template <typename T, typename... Ts>
