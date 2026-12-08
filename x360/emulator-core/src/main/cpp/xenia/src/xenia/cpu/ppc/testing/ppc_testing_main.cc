@@ -841,12 +841,12 @@ bool RunTests(const std::vector<std::string>& test_names) {
 // (wrong results in random tests and crashes, most often under qemu, whose
 // counter is coarse). Checked at every start, so in every run.
 static bool CheckFileMappingsArePrivate() {
-#if (XE_PLATFORM_LINUX || XE_PLATFORM_MAC) && !XE_PLATFORM_ANDROID &&     !XE_PLATFORM_xendroid
+#if (XE_PLATFORM_LINUX || XE_PLATFORM_MAC) && !XE_PLATFORM_ANDROID && \
+    !XE_PLATFORM_xendroid
   const std::string name =
       xe::memory::UniqueFileMappingName("xenia_test_mapping");
   if (name == xe::memory::UniqueFileMappingName("xenia_test_mapping")) {
-    fprintf(stderr, "Two file mappings were given the same name (%s)
-",
+    fprintf(stderr, "Two file mappings were given the same name (%s)\n",
             name.c_str());
     return false;
   }
@@ -882,8 +882,7 @@ static bool CheckFileMappingsArePrivate() {
   if (!ok) {
     fprintf(stderr,
             "Two file mappings created under one name share their pages: "
-            "processes running at once would share guest memory and code
-");
+            "processes running at once would share guest memory and code\n");
   }
   return ok;
 #else
