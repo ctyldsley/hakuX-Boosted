@@ -16,6 +16,12 @@
 #include <arm_neon.h>
 #endif
 
+#if XE_PLATFORM_WIN32
+#include "xenia/base/platform_win.h"
+#else
+#include <unistd.h>
+#endif
+
 DEFINE_bool(
     writable_executable_memory, true,
     "Allow mapping memory with both write and execute access, for simulating "
@@ -32,6 +38,17 @@ WatchCounters watch_counters_;
 bool IsWritableExecutableMemoryPreferred() {
   return IsWritableExecutableMemorySupported() &&
          cvars::writable_executable_memory;
+}
+
+std::string UniqueFileMappingName(std::string_view prefix) {
+  static std::atomic<uint32_t> count{0};
+#if XE_PLATFORM_WIN32
+  const uint64_t process_id = GetCurrentProcessId();
+#else
+  const uint64_t process_id = static_cast<uint64_t>(getpid());
+#endif
+  return std::string(prefix) + "_" + std::to_string(process_id) + "_" +
+         std::to_string(count.fetch_add(1, std::memory_order_relaxed));
 }
 
 using xe::swcache::CacheLine;

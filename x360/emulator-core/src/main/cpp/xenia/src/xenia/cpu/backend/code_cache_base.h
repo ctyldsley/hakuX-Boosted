@@ -177,8 +177,9 @@ class CodeCacheBase : public CodeCache {
   // Virtual so that platform-specific derived classes (Win32/POSIX) can
   // override and chain up to add unwind registration.
   virtual bool Initialize() {
-    file_name_ =
-        fmt::format("xenia_code_cache_{}", Clock::QueryHostTickCount());
+    // hakuX-Boosted: unique to this process and this code cache (see
+    // UniqueFileMappingName).
+    file_name_ = xe::memory::UniqueFileMappingName("xenia_code_cache");
     mapping_ = xe::memory::CreateFileMappingHandle(
         file_name_, kGeneratedCodeSize,
         xe::memory::PageAccess::kExecuteReadWrite, false);
