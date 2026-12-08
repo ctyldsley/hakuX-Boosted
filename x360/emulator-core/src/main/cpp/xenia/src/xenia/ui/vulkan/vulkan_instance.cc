@@ -142,6 +142,27 @@ DEFINE_string(
         "Vulkan");
 UPDATE_from_string(turnip_debug, 2026, 7, 24, 12, "");
 
+// hakuX-Boosted: Turnip's per-render-pass choice of tiled (GMEM) or sysmem,
+// for when turnip_debug leaves tiling on (see turnip_msaa_passes
+// and boosted/notes/gpu-tiled.md). Read by the driver at device creation from
+// the environment, like TU_DEBUG. Empty leaves the variable unset (the
+// driver's default, 'bandwidth').
+DEFINE_string(
+    turnip_autotune_algo, "",
+    "TU_AUTOTUNE_ALGO for the Turnip driver: how it picks tiled (GMEM) or "
+    "sysmem for each render pass when turnip_debug has no 'sysmem'. "
+    "'bandwidth' (the driver's default, estimated memory traffic), 'profiled' "
+    "(measures both and keeps the faster), 'profiled_imm', 'prefer_sysmem', "
+    "'prefer_gmem'. Empty leaves it unset. Turnip only.",
+    "Vulkan");
+DEFINE_string(
+    turnip_autotune_flags, "",
+    "TU_AUTOTUNE_FLAGS for the Turnip driver, comma-separated: 'big_gmem' "
+    "(passes with 10 or more draws tiled), 'tune_small' (also tune passes "
+    "with under 5 draws, which otherwise stay sysmem), 'preempt_optimize'. "
+    "Empty leaves it unset. Turnip only.",
+    "Vulkan");
+
 // hakuX-Boosted: from hakuX's native/app/vkdriver.c (the same adrenotools
 // revision and patch, tools/native/adrenotools-kgsl-context-priority.patch).
 //
@@ -248,6 +269,18 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
     if (!tu_debug.empty()) {
       setenv("TU_DEBUG", tu_debug.c_str(), 1);
       XELOGI("Set TU_DEBUG={} for the Turnip Vulkan driver", tu_debug);
+    }
+    // hakuX-Boosted: the autotuner's algorithm and flags, read once at
+    // device creation (tu_autotune::get_env_config).
+    if (!std::string(cvars::turnip_autotune_algo).empty()) {
+      setenv("TU_AUTOTUNE_ALGO", cvars::turnip_autotune_algo.c_str(), 1);
+      XELOGI("Set TU_AUTOTUNE_ALGO={} for the Turnip Vulkan driver",
+             cvars::turnip_autotune_algo);
+    }
+    if (!std::string(cvars::turnip_autotune_flags).empty()) {
+      setenv("TU_AUTOTUNE_FLAGS", cvars::turnip_autotune_flags.c_str(), 1);
+      XELOGI("Set TU_AUTOTUNE_FLAGS={} for the Turnip Vulkan driver",
+             cvars::turnip_autotune_flags);
     }
     // One UI and HyperOS/MIUI: their framebuffer stack needs the UBWC flag hint for
     // Turnip to sample rendered images correctly.

@@ -97,10 +97,35 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   struct Framebuffer {
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     VkExtent2D host_extent{};
+    // hakuX-Boosted: turnip_msaa_passes. Set for a multisampled
+    // framebuffer while the option is in effect: every pass that renders to
+    // it records the sysmem pin barrier (kSysmemPin*StageMask) right after it
+    // begins, so Turnip renders that pass in sysmem and is free to tile the
+    // rest.
+    bool keep_in_sysmem = false;
     Framebuffer() = default;
-    Framebuffer(VkFramebuffer framebuffer, const VkExtent2D& host_extent)
-        : framebuffer(framebuffer), host_extent(host_extent) {}
+    Framebuffer(VkFramebuffer framebuffer, const VkExtent2D& host_extent,
+                bool keep_in_sysmem = false)
+        : framebuffer(framebuffer),
+          host_extent(host_extent),
+          keep_in_sysmem(keep_in_sysmem) {}
   };
+
+  // hakuX-Boosted: turnip_msaa_passes. An execution-only
+  // dependency from a stage outside framebuffer space to "nothing", recorded
+  // as a pipeline barrier inside a pass. Turnip (tu_barrier) turns GMEM off
+  // for the render pass instance that holds any barrier whose stages are not
+  // all framebuffer-space ("Non-framebuffer-space barrier"), before its
+  // autotuner is asked. DRAW_INDIRECT maps to Turnip's earliest source stage
+  // and BOTTOM_OF_PIPE to no destination stage, and with no access bits the
+  // barrier adds no cache flush and no wait: it costs no GPU commands. A
+  // render pass object declares the same dependency on its subpass (a
+  // self-dependency), which makes the barrier valid Vulkan there.
+  static constexpr VkPipelineStageFlags kSysmemPinSrcStageMask =
+      VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+  static constexpr VkPipelineStageFlags kSysmemPinDstStageMask =
+      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+  bool msaa_passes_force_sysmem() const { return msaa_passes_force_sysmem_; }
 
   VulkanRenderTargetCache(const RegisterFile& register_file,
                           const Memory& memory, TraceWriter& trace_writer,
@@ -454,6 +479,13 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   uint32_t inpass_combos_[16] = {};
   uint32_t inpass_combo_count_ = 0;
   bool use_dynamic_rendering_ = false;
+  // hakuX-Boosted: turnip_msaa_passes, decided once in Initialize (render
+  // passes and framebuffers are cached, so it can't change while they exist).
+  // turnip_tiling_: the driver is Turnip and TU_DEBUG has no 'sysmem', so
+  // Turnip may tile a pass. msaa_passes_force_sysmem_: multisampled passes get
+  // the sysmem pin (only ever with turnip_tiling_).
+  bool turnip_tiling_ = false;
+  bool msaa_passes_force_sysmem_ = false;
   VkPipelineStageFlags color_draw_stage_mask_ =
       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
   VkAccessFlags color_draw_access_mask_ =
